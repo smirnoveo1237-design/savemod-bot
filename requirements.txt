@@ -1,0 +1,6 @@
+aiogram>=3.13
+aiohttp>=3.9
+Pillow>=10.1
+python-dotenv>=1.0
+pyrogram>=2.0
+tgcrypto>=1.2

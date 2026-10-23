@@ -1,0 +1,5958 @@
+import asyncio
+import ast
+import html
+import json
+import logging
+import operator
+import os
+import random
+import re
+import shutil
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+from io import BytesIO
+from urllib.parse import urlparse
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.types import ErrorEvent
+from aiogram.filters import Command
+from aiogram.types import (
+    BusinessConnection,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from aiogram.types import BusinessMessagesDeleted
+from dotenv import load_dotenv
+from PIL import Image, ImageEnhance
+
+# --- Кодировка вывода: без этого бот падает на Windows (cp1251) ---
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# override=True: ключи из .env должны побеждать системные переменные
+# (в окружении может лежать старый/истёкший GROQ_API_KEY)
+load_dotenv(override=True)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "savemod.db")
+LOG_PATH = os.path.join(BASE_DIR, "savemod.log")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_PATH, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+log = logging.getLogger("savemod")
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
+
+# Список моделей для авто-фоллбэка: если основная недоступна/переполнена,
+# бот автоматически переключится на следующую рабочую.
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_MODELS", f"{GEMINI_MODEL},gemini-3.6-flash,gemini-3.5-flash-lite").split(",")
+    if m.strip()
+]
+
+if not TOKEN:
+    log.error("BOT_TOKEN не задан в .env")
+    raise SystemExit(1)
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+# Кэш сообщений для восстановления удалённых (Telegram не присылает текст удалённых)
+message_cache: dict[tuple[int, int], dict] = {}
+
+# Состояние входа в MTProto (.login -> .code) по id владельца
+pending_mtproto_login: dict[int, dict] = {}
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS business_connections (
+                user_id       INTEGER PRIMARY KEY,
+                connection_id TEXT,
+                is_enabled    INTEGER DEFAULT 1,
+                created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS afk_users (
+                user_id INTEGER PRIMARY KEY,
+                message TEXT,
+                set_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS stats (
+                user_id      INTEGER PRIMARY KEY,
+                commands_used INTEGER DEFAULT 0,
+                last_active  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS games (
+                user_id    INTEGER PRIMARY KEY,
+                game_data  TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS notes (
+                user_id    INTEGER,
+                note_id    INTEGER,
+                note_text  TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, note_id)
+            );
+            CREATE TABLE IF NOT EXISTS reminders (
+                user_id       INTEGER,
+                reminder_id   INTEGER,
+                reminder_text TEXT,
+                chat_id       INTEGER,
+                remind_at     TEXT,
+                created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, reminder_id)
+            );
+            CREATE TABLE IF NOT EXISTS muted_users (
+                user_id  INTEGER,
+                chat_id  INTEGER,
+                muted_by INTEGER,
+                muted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, chat_id)
+            );
+            CREATE TABLE IF NOT EXISTS chat_settings (
+                chat_id  INTEGER PRIMARY KEY,
+                antimute INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER PRIMARY KEY,
+                kawaii  INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS autoresponder (
+                chat_id   INTEGER PRIMARY KEY,
+                is_active INTEGER DEFAULT 0,
+                response  TEXT DEFAULT '',
+                pattern   TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                owner_id INTEGER,
+                sender_id INTEGER,
+                sender_name TEXT,
+                text TEXT,
+                message_id INTEGER,
+                deleted INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_chat
+                ON chat_history(chat_id, id);
+            CREATE TABLE IF NOT EXISTS instant_reply (
+                user_id INTEGER PRIMARY KEY,
+                is_active INTEGER DEFAULT 0,
+                response TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS deleted_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                user_id INTEGER,
+                user_name TEXT,
+                text TEXT,
+                message_id INTEGER,
+                deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS fun_stats (
+                user_id INTEGER PRIMARY KEY,
+                games_won INTEGER DEFAULT 0,
+                games_played INTEGER DEFAULT 0,
+                jokes_sent INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS wordle_state (
+                user_id INTEGER PRIMARY KEY,
+                word TEXT,
+                attempts INTEGER DEFAULT 0,
+                history TEXT DEFAULT '[]',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS hangman_state (
+                user_id INTEGER PRIMARY KEY,
+                word TEXT,
+                guessed TEXT DEFAULT '[]',
+                wrong INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS memory_state (
+                user_id INTEGER PRIMARY KEY,
+                cards TEXT,
+                revealed TEXT DEFAULT '[]',
+                matched TEXT DEFAULT '[]',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS battle_state (
+                user_id INTEGER PRIMARY KEY,
+                hp_player INTEGER DEFAULT 100,
+                hp_bot INTEGER DEFAULT 100,
+                turn TEXT DEFAULT 'player',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS schedule_items (
+                user_id   INTEGER NOT NULL,
+                item_id   INTEGER NOT NULL,
+                day_of_week INTEGER NOT NULL,
+                time      TEXT NOT NULL,
+                subject   TEXT NOT NULL,
+                note      TEXT DEFAULT '',
+                PRIMARY KEY (user_id, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS schedule_settings (
+                user_id        INTEGER PRIMARY KEY,
+                chat_id        INTEGER,
+                morning_time   TEXT DEFAULT '07:00',
+                evening_time   TEXT DEFAULT '20:00',
+                enabled        INTEGER DEFAULT 1,
+                vacation       INTEGER DEFAULT 0,
+                changes        TEXT DEFAULT '',
+                changes_date   TEXT DEFAULT '',
+                last_morning   TEXT DEFAULT '',
+                last_evening   TEXT DEFAULT ''
+            );
+            """
+        )
+        # Миграции старых баз: добавляем колонки, если их ещё нет
+        for _table, _col, _decl in (
+            ("chat_history", "message_id", "INTEGER"),
+            ("chat_history", "deleted", "INTEGER DEFAULT 0"),
+            ("deleted_messages", "message_id", "INTEGER"),
+        ):
+            _cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_table})").fetchall()}
+            if _col not in _cols:
+                conn.execute(f"ALTER TABLE {_table} ADD COLUMN {_col} {_decl}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_msg "
+            "ON chat_history(chat_id, message_id)"
+        )
+    log.info("БД готова: %s", DB_PATH)
+
+
+init_db()
+
+
+# --- business_connections ---
+def save_connection(user_id: int, conn_id: str):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO business_connections (user_id, connection_id, is_enabled) VALUES (?, ?, 1)",
+            (user_id, conn_id),
+        )
+
+
+def remove_connection(user_id: int):
+    with db() as c:
+        c.execute("UPDATE business_connections SET is_enabled = 0 WHERE user_id = ?", (user_id,))
+
+
+def get_connection(user_id: int):
+    with db() as c:
+        row = c.execute(
+            "SELECT connection_id FROM business_connections WHERE user_id = ? AND is_enabled = 1",
+            (user_id,),
+        ).fetchone()
+        return row["connection_id"] if row else None
+
+
+def get_owner_by_connection(conn_id: str):
+    """Владелец Business-подключения по его connection_id."""
+    if not conn_id:
+        return None
+    with db() as c:
+        row = c.execute(
+            "SELECT user_id FROM business_connections WHERE connection_id = ? AND is_enabled = 1",
+            (conn_id,),
+        ).fetchone()
+        return row["user_id"] if row else None
+
+
+# --- stats ---
+def update_stats(user_id: int):
+    with db() as c:
+        c.execute(
+            "INSERT INTO stats (user_id, commands_used, last_active) VALUES (?, 1, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "commands_used = commands_used + 1, last_active = CURRENT_TIMESTAMP",
+            (user_id,),
+        )
+
+
+def get_stats(user_id: int):
+    with db() as c:
+        row = c.execute(
+            "SELECT commands_used, last_active FROM stats WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return (row["commands_used"], row["last_active"]) if row else (0, None)
+
+
+# --- afk ---
+def set_afk(user_id: int, message: str):
+    with db() as c:
+        c.execute("REPLACE INTO afk_users (user_id, message) VALUES (?, ?)", (user_id, message))
+
+
+def remove_afk(user_id: int):
+    with db() as c:
+        c.execute("DELETE FROM afk_users WHERE user_id = ?", (user_id,))
+
+
+def get_afk(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT message, set_at FROM afk_users WHERE user_id = ?", (user_id,)).fetchone()
+        return (row["message"], row["set_at"]) if row else None
+
+
+# --- games ---
+def save_game(user_id: int, data: dict):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO games (user_id, game_data, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (user_id, json.dumps(data)),
+        )
+
+
+def get_game(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT game_data FROM games WHERE user_id = ?", (user_id,)).fetchone()
+        return json.loads(row["game_data"]) if row else None
+
+
+def delete_game(user_id: int):
+    with db() as c:
+        c.execute("DELETE FROM games WHERE user_id = ?", (user_id,))
+
+
+# --- notes ---
+def save_note(user_id: int, text: str) -> int:
+    with db() as c:
+        row = c.execute("SELECT MAX(note_id) AS m FROM notes WHERE user_id = ?", (user_id,)).fetchone()
+        note_id = (row["m"] or 0) + 1
+        c.execute(
+            "INSERT INTO notes (user_id, note_id, note_text) VALUES (?, ?, ?)", (user_id, note_id, text)
+        )
+        return note_id
+
+
+def get_notes(user_id: int):
+    with db() as c:
+        return c.execute(
+            "SELECT note_id, note_text, created_at FROM notes WHERE user_id = ? ORDER BY note_id",
+            (user_id,),
+        ).fetchall()
+
+
+def delete_note(user_id: int, note_id: int):
+    with db() as c:
+        c.execute("DELETE FROM notes WHERE user_id = ? AND note_id = ?", (user_id, note_id))
+
+
+# --- reminders ---
+def save_reminder(user_id: int, chat_id: int, text: str, remind_at: datetime) -> int:
+    with db() as c:
+        row = c.execute(
+            "SELECT MAX(reminder_id) AS m FROM reminders WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        rid = (row["m"] or 0) + 1
+        c.execute(
+            "INSERT INTO reminders (user_id, reminder_id, reminder_text, chat_id, remind_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, rid, text, chat_id, remind_at.isoformat()),
+        )
+        return rid
+
+
+def get_reminders(user_id: int):
+    with db() as c:
+        return c.execute(
+            "SELECT reminder_id, reminder_text, remind_at FROM reminders WHERE user_id = ? ORDER BY remind_at",
+            (user_id,),
+        ).fetchall()
+
+
+def delete_reminder(user_id: int, reminder_id: int):
+    with db() as c:
+        c.execute("DELETE FROM reminders WHERE user_id = ? AND reminder_id = ?", (user_id, reminder_id))
+
+
+def get_due_reminders():
+    with db() as c:
+        return c.execute(
+            "SELECT * FROM reminders WHERE remind_at <= ?", (datetime.now().isoformat(),)
+        ).fetchall()
+
+
+# --- schedule ---
+DAYS_RU = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+DAY_ALIASES = {
+    "пн": 0, "понедельник": 0, "mon": 0, "monday": 0,
+    "вт": 1, "вторник": 1, "tue": 1, "tuesday": 1,
+    "ср": 2, "среда": 2, "wed": 2, "wednesday": 2,
+    "чт": 3, "четверг": 3, "thu": 3, "thursday": 3,
+    "пт": 4, "пятница": 4, "fri": 4, "friday": 4,
+    "сб": 5, "суббота": 5, "sat": 5, "saturday": 5,
+    "вс": 6, "воскресенье": 6, "sun": 6, "sunday": 6,
+}
+
+
+def parse_day(s: str):
+    s = s.lower().strip()
+    if s in DAY_ALIASES:
+        return DAY_ALIASES[s]
+    if s.isdigit() and 0 <= int(s) <= 6:
+        return int(s)
+    if s == "today" or s == "сегодня":
+        return datetime.now().weekday()
+    if s == "tomorrow" or s == "завтра":
+        return (datetime.now() + timedelta(days=1)).weekday()
+    return None
+
+
+def get_schedule_settings(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT * FROM schedule_settings WHERE user_id = ?", (user_id,)).fetchone()
+        if not row:
+            c.execute("INSERT INTO schedule_settings (user_id) VALUES (?)", (user_id,))
+            row = c.execute("SELECT * FROM schedule_settings WHERE user_id = ?", (user_id,)).fetchone()
+        return row
+
+
+def save_schedule_settings(user_id: int, **kw):
+    get_schedule_settings(user_id)
+    if not kw:
+        return
+    cols = ", ".join(f"{k} = ?" for k in kw)
+    vals = list(kw.values()) + [user_id]
+    with db() as c:
+        c.execute(f"UPDATE schedule_settings SET {cols} WHERE user_id = ?", vals)
+
+
+def get_schedule_items(user_id: int, day_of_week=None):
+    with db() as c:
+        if day_of_week is None:
+            return c.execute(
+                "SELECT * FROM schedule_items WHERE user_id = ? ORDER BY day_of_week, time",
+                (user_id,),
+            ).fetchall()
+        return c.execute(
+            "SELECT * FROM schedule_items WHERE user_id = ? AND day_of_week = ? ORDER BY time",
+            (user_id, day_of_week),
+        ).fetchall()
+
+
+def add_schedule_item(user_id: int, day_of_week: int, time: str, subject: str, note: str = "") -> int:
+    with db() as c:
+        row = c.execute(
+            "SELECT MAX(item_id) AS m FROM schedule_items WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        rid = (row["m"] or 0) + 1
+        c.execute(
+            "INSERT INTO schedule_items (user_id, item_id, day_of_week, time, subject, note) VALUES (?,?,?,?,?,?)",
+            (user_id, rid, day_of_week, time, subject, note),
+        )
+        return rid
+
+
+def delete_schedule_item(user_id: int, item_id: int):
+    with db() as c:
+        c.execute("DELETE FROM schedule_items WHERE user_id = ? AND item_id = ?", (user_id, item_id))
+def delete_schedule_day(user_id: int, day_of_week: int):
+    with db() as c:
+        c.execute("DELETE FROM schedule_items WHERE user_id = ? AND day_of_week = ?", (user_id, day_of_week))
+
+def copy_schedule_day(user_id: int, src: int, dst: int):
+    with db() as c:
+        rows = c.execute("SELECT time, subject, note FROM schedule_items WHERE user_id = ? AND day_of_week = ?", (user_id, src)).fetchall()
+        for r in rows:
+            add_schedule_item(user_id, dst, r["time"], r["subject"], r["note"])
+
+
+
+
+
+def format_schedule_for_day(user_id: int, day_of_week: int, title: str = "") -> str:
+    items = get_schedule_items(user_id, day_of_week)
+    day_name = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"][day_of_week]
+    if title:
+        head = title
+    else:
+        head = f"📅 {day_name}"
+    lines = [head, ""]
+    if not items:
+        lines.append("— нет уроков —")
+    else:
+        for r in items:
+            line = f"• {r['time']} — {r['subject']}"
+            if r['note']:
+                line += f" ({r['note']})"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def get_all_schedule_users():
+    with db() as c:
+        return c.execute("SELECT * FROM schedule_settings WHERE enabled = 1").fetchall()
+
+
+# --- mute ---
+def add_muted(user_id: int, chat_id: int, muted_by: int):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO muted_users (user_id, chat_id, muted_by) VALUES (?, ?, ?)",
+            (user_id, chat_id, muted_by),
+        )
+
+
+def remove_muted(user_id: int, chat_id: int):
+    with db() as c:
+        c.execute("DELETE FROM muted_users WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
+
+
+def is_muted(user_id: int, chat_id: int) -> bool:
+    with db() as c:
+        return (
+            c.execute(
+                "SELECT 1 FROM muted_users WHERE user_id = ? AND chat_id = ?", (user_id, chat_id)
+            ).fetchone()
+            is not None
+        )
+
+
+# --- settings ---
+def get_user_settings(user_id: int) -> dict:
+    with db() as c:
+        row = c.execute("SELECT kawaii FROM user_settings WHERE user_id = ?", (user_id,)).fetchone()
+        return {"kawaii": bool(row["kawaii"]) if row else False}
+
+
+def set_kawaii(user_id: int, value: bool):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO user_settings (user_id, kawaii, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (user_id, int(value)),
+        )
+
+
+def get_antimute(chat_id: int) -> bool:
+    with db() as c:
+        row = c.execute("SELECT antimute FROM chat_settings WHERE chat_id = ?", (chat_id,)).fetchone()
+        return bool(row["antimute"]) if row else False
+
+
+def set_antimute(chat_id: int, value: bool):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO chat_settings (chat_id, antimute, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (chat_id, int(value)),
+        )
+
+
+# --- autoresponder ---
+def get_autoresponder(chat_id: int):
+    with db() as c:
+        row = c.execute(
+            "SELECT is_active, response, pattern FROM autoresponder WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+        return row if row else None
+
+
+def set_autoresponder(chat_id: int, is_active: bool, response: str = None, pattern: str = None):
+    with db() as c:
+        existing = get_autoresponder(chat_id)
+        cur_active = existing["is_active"] if existing else 0
+        cur_resp = existing["response"] if existing else ""
+        cur_pat = existing["pattern"] if existing else ""
+        c.execute(
+            "REPLACE INTO autoresponder (chat_id, is_active, response, pattern, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (chat_id, int(is_active), response if response is not None else cur_resp, pattern if pattern is not None else cur_pat),
+        )
+
+
+# --- chat history ---
+_HISTORY_MAX_ROWS = 30000  # сколько сообщений храним на чат
+# Служебные сообщения самого бота не должны попадать в статистику переписки
+_HISTORY_SKIP_PREFIXES = (
+    "📊 История чата", "📋 Источник:", "⏳ Анализирую", "⏳ Загружаю",
+    "🚩 Флаги", "📭 История", "🧠 Анализ ИИ", "🧠 Анализирую",
+)
+_history_inserts = 0
+
+
+def save_history_message(chat_id: int, owner_id: int | None, sender_id: int,
+                         sender_name: str, text: str, message_id: int | None = None):
+    """Накапливаем переписку бизнес-чатов для команды .history."""
+    global _history_inserts
+    text = (text or "").strip()
+    if not text or text.startswith(_HISTORY_SKIP_PREFIXES):
+        return
+    with db() as c:
+        if message_id is not None:
+            dup = c.execute(
+                "SELECT id FROM chat_history WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if dup:
+                return
+        c.execute(
+            "INSERT INTO chat_history (chat_id, owner_id, sender_id, sender_name, text, "
+            "message_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, owner_id, sender_id, (sender_name or str(sender_id))[:64],
+             text[:1000], message_id,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        _history_inserts += 1
+        # Периодическая чистка: держим последние N строк на чат
+        if _history_inserts % 100 == 0:
+            c.execute(
+                "DELETE FROM chat_history WHERE chat_id = ? AND id NOT IN "
+                "(SELECT id FROM chat_history WHERE chat_id = ? ORDER BY id DESC LIMIT ?)",
+                (chat_id, chat_id, _HISTORY_MAX_ROWS),
+            )
+
+
+def get_history_messages(chat_id: int, limit: int = 500) -> list[dict]:
+    """Последние N сообщений чата по возрастанию времени."""
+    with db() as c:
+        rows = c.execute(
+            "SELECT sender_id, sender_name, text, created_at, message_id, deleted "
+            "FROM chat_history WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, limit),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+
+def get_history_row(chat_id: int, message_id: int) -> dict | None:
+    """Одно сообщение истории по telegram message_id (для удалённых)."""
+    with db() as c:
+        row = c.execute(
+            "SELECT sender_id, sender_name, text, created_at FROM chat_history "
+            "WHERE chat_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+            (chat_id, message_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_deleted_ids(chat_id: int) -> set[int]:
+    """ID сообщений, которые бот видел удалёнными в этом чате."""
+    with db() as c:
+        rows = c.execute(
+            "SELECT message_id FROM chat_history "
+            "WHERE chat_id = ? AND deleted = 1 AND message_id IS NOT NULL",
+            (chat_id,),
+        ).fetchall()
+        return {int(r["message_id"]) for r in rows}
+
+
+def mark_history_deleted(chat_id: int, message_id: int):
+    with db() as c:
+        c.execute(
+            "UPDATE chat_history SET deleted = 1 WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+
+
+def get_last_chat(owner_id: int) -> int | None:
+    """Последний активный бизнес-чат владельца (для .history в личке)."""
+    with db() as c:
+        row = c.execute(
+            "SELECT chat_id FROM chat_history WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+            (owner_id,),
+        ).fetchone()
+        return row["chat_id"] if row else None
+
+
+# --- instant reply: автоответ на КАЖДОЕ входящее в ЛС ---
+def get_instant_reply(user_id: int):
+    with db() as c:
+        return c.execute(
+            "SELECT is_active, response FROM instant_reply WHERE user_id = ?", (user_id,)
+        ).fetchone()
+
+
+def set_instant_reply(user_id: int, is_active: bool, response: str | None = None):
+    with db() as c:
+        existing = get_instant_reply(user_id)
+        cur_resp = existing["response"] if existing and existing["response"] else DEFAULT_INSTANT_REPLY
+        c.execute(
+            "REPLACE INTO instant_reply (user_id, is_active, response, updated_at) "
+            "VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            (user_id, int(is_active), response if response is not None else cur_resp),
+        )
+
+
+# --- deleted messages ---
+def save_deleted_message(chat_id: int, user_id: int, user_name: str, text: str,
+                         message_id: int | None = None):
+    with db() as c:
+        if message_id is not None:
+            dup = c.execute(
+                "SELECT id FROM deleted_messages WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if dup:
+                return
+        c.execute(
+            "INSERT INTO deleted_messages (chat_id, user_id, user_name, text, message_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (chat_id, user_id, user_name, text, message_id),
+        )
+
+
+def get_deleted_messages(chat_id: int, limit: int = 20):
+    with db() as c:
+        return c.execute(
+            "SELECT user_id, user_name, text, deleted_at, message_id FROM deleted_messages "
+            "WHERE chat_id = ? ORDER BY deleted_at DESC LIMIT ?",
+            (chat_id, limit),
+        ).fetchall()
+
+
+def get_deleted_messages_all(limit: int = 20):
+    with db() as c:
+        return c.execute(
+            "SELECT chat_id, user_id, user_name, text, deleted_at, message_id FROM deleted_messages "
+            "ORDER BY deleted_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
+
+def clear_deleted_messages(chat_id: int):
+    with db() as c:
+        c.execute("DELETE FROM deleted_messages WHERE chat_id = ?", (chat_id,))
+    with db() as c:
+        c.execute("DELETE FROM deleted_messages WHERE chat_id = ?", (chat_id,))
+
+
+# --- fun stats ---
+def update_fun_stats(user_id: int, field: str):
+    with db() as c:
+        c.execute(
+            f"INSERT INTO fun_stats (user_id, {field}) VALUES (?, 1) "
+            f"ON CONFLICT(user_id) DO UPDATE SET {field} = {field} + 1, updated_at = CURRENT_TIMESTAMP",
+            (user_id,),
+        )
+
+
+def get_fun_stats(user_id: int):
+    with db() as c:
+        row = c.execute(
+            "SELECT games_won, games_played, jokes_sent FROM fun_stats WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return dict(row) if row else {"games_won": 0, "games_played": 0, "jokes_sent": 0}
+
+
+# --- wordle ---
+def set_wordle(user_id: int, word: str):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO wordle_state (user_id, word, attempts, history, updated_at) VALUES (?, ?, 0, '[]', CURRENT_TIMESTAMP)",
+            (user_id, word),
+        )
+
+
+def get_wordle(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT word, attempts, history FROM wordle_state WHERE user_id = ?", (user_id,)).fetchone()
+        return row if row else None
+
+
+def update_wordle(user_id: int, attempts: int, history: list):
+    with db() as c:
+        c.execute(
+            "UPDATE wordle_state SET attempts = ?, history = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (attempts, json.dumps(history), user_id),
+        )
+
+
+def delete_wordle(user_id: int):
+    with db() as c:
+        c.execute("DELETE FROM wordle_state WHERE user_id = ?", (user_id,))
+
+
+# --- hangman ---
+def set_hangman(user_id: int, word: str):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO hangman_state (user_id, word, guessed, wrong, updated_at) VALUES (?, ?, '[]', 0, CURRENT_TIMESTAMP)",
+            (user_id, word),
+        )
+
+
+def get_hangman(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT word, guessed, wrong FROM hangman_state WHERE user_id = ?", (user_id,)).fetchone()
+        return row if row else None
+
+
+def update_hangman(user_id: int, guessed: list, wrong: int):
+    with db() as c:
+        c.execute(
+            "UPDATE hangman_state SET guessed = ?, wrong = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (json.dumps(guessed), wrong, user_id),
+        )
+
+
+def delete_hangman(user_id: int):
+    with db() as c:
+        c.execute("DELETE FROM hangman_state WHERE user_id = ?", (user_id,))
+
+
+# --- memory ---
+def set_memory(user_id: int, cards: list):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO memory_state (user_id, cards, revealed, matched, updated_at) VALUES (?, ?, '[]', '[]', CURRENT_TIMESTAMP)",
+            (user_id, json.dumps(cards)),
+        )
+
+
+def get_memory(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT cards, revealed, matched FROM memory_state WHERE user_id = ?", (user_id,)).fetchone()
+        return row if row else None
+
+
+def update_memory(user_id: int, revealed: list, matched: list):
+    with db() as c:
+        c.execute(
+            "UPDATE memory_state SET revealed = ?, matched = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+            (json.dumps(revealed), json.dumps(matched), user_id),
+        )
+
+
+def delete_memory(user_id: int):
+    with db() as c:
+        c.execute("DELETE FROM memory_state WHERE user_id = ?", (user_id,))
+
+
+# --- battle ---
+def set_battle(user_id: int, hp_player: int = 100, hp_bot: int = 100, turn: str = "player"):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO battle_state (user_id, hp_player, hp_bot, turn, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (user_id, hp_player, hp_bot, turn),
+        )
+
+
+def get_battle(user_id: int):
+    with db() as c:
+        row = c.execute("SELECT hp_player, hp_bot, turn FROM battle_state WHERE user_id = ?", (user_id,)).fetchone()
+        return row if row else None
+
+
+def delete_battle(user_id: int):
+    with db() as c:
+        c.execute("DELETE FROM battle_state WHERE user_id = ?", (user_id,))
+
+
+# ============================================================
+# SENDER — единый слой отправки для обоих режимов
+# ============================================================
+
+class Sender:
+    """Отправляет сообщения от имени бота (личный чат) или от имени
+    подключённого Business-аккаунта (business_connection_id)."""
+
+    def __init__(self, chat_id: int, conn_id: str | None = None):
+        self.chat_id = chat_id
+        self.conn_id = conn_id
+
+    def _bc(self, kwargs: dict) -> dict:
+        if self.conn_id:
+            kwargs["business_connection_id"] = self.conn_id
+        return kwargs
+
+    async def send(self, text: str, **kw):
+        kw.setdefault("parse_mode", "Markdown")
+        try:
+            return await bot.send_message(self.chat_id, text, **self._bc(kw))
+        except TelegramBadRequest as e:
+            # Частая причина — невалидная разметка Markdown в пользовательском тексте.
+            # Не роняем бота: отправляем без разметки.
+            if "parse entities" in str(e).lower() or "can't parse" in str(e).lower():
+                kw.pop("parse_mode", None)
+                return await bot.send_message(self.chat_id, text, **self._bc(kw))
+            raise
+
+    async def edit(self, message_id: int, text: str, **kw):
+        kw.setdefault("parse_mode", "Markdown")
+        try:
+            return await bot.edit_message_text(
+                text, chat_id=self.chat_id, message_id=message_id, **self._bc(kw)
+            )
+        except TelegramBadRequest as e:
+            if "parse entities" in str(e).lower() or "can't parse" in str(e).lower():
+                kw.pop("parse_mode", None)
+                return await bot.edit_message_text(
+                    text, chat_id=self.chat_id, message_id=message_id, **self._bc(kw)
+                )
+            if "message is not modified" in str(e).lower():
+                return None
+            raise
+
+    async def dice(self, emoji: str | None = None):
+        return await bot.send_dice(self.chat_id, emoji=emoji, **self._bc({}))
+
+    async def animation(self, url: str, caption: str | None = None):
+        return await bot.send_animation(self.chat_id, url, caption=caption, **self._bc({}))
+
+    async def photo(self, photo, caption: str | None = None):
+        return await bot.send_photo(self.chat_id, photo=photo, caption=caption, **self._bc({}))
+
+    async def delete(self, message_id: int):
+        try:
+            if self.conn_id:
+                # deleteMessage() в Bot API не принимает business_connection_id —
+                # для бизнес-сообщений есть отдельный метод deleteBusinessMessages
+                from aiogram.methods import DeleteBusinessMessages
+                return await bot(
+                    DeleteBusinessMessages(
+                        business_connection_id=self.conn_id,
+                        message_ids=[message_id],
+                    )
+                )
+            return await bot.delete_message(self.chat_id, message_id)
+        except TelegramAPIError:
+            return None
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def time_status() -> str:
+    h = datetime.now().hour
+    if 5 <= h < 12:
+        return "Доброе утро"
+    if 12 <= h < 17:
+        return "Добрый день"
+    if 17 <= h < 21:
+        return "Добрый вечер"
+    return "Доброй ночи"
+
+
+def header(title: str, emoji: str = "*") -> str:
+    return f"{emoji} *{title}*\n" + "-" * 28 + "\n"
+
+
+def footer() -> str:
+    return "\n" + "-" * 28 + "\nSaveModBot"
+
+
+def safe_eval(expr: str):
+    """Калькулятор без eval: только арифметика."""
+    ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+    }
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.operand))
+        raise ValueError("Недопустимое выражение")
+
+    return _eval(ast.parse(expr, mode="eval"))
+
+
+# --- история чата (.history) и мгновенный автоответ (.instant) ---
+DEFAULT_INSTANT_REPLY = "✅ Принял! Отвечу тебе чуть позже."
+HISTORY_SESSION_GAP = 1800  # пауза в секундах, после которой начинается новая диалоговая сессия
+
+HISTORY_STOPWORDS = {
+    "это", "эта", "этот", "эти", "это", "вот", "так", "такой", "такая", "также",
+    "только", "чтобы", "потому", "поэтому", "когда", "где", "почему", "можно",
+    "нужно", "надо", "будет", "быть", "был", "была", "были", "есть", "нет",
+    "еще", "ещё", "уже", "вот", "как", "чем", "бы", "же", "бы", "для", "при",
+    "его", "её", "ее", "их", "мой", "моя", "моё", "мое", "твой", "твоя",
+    "себя", "себе", "сам", "сама", "все", "всё", "всех", "всем", "мне", "тебе",
+    "ему", "ей", "нам", "вам", "им", "этим", "мне", "меня", "тебя", "его",
+    "the", "and", "for", "you", "that", "with", "this", "have", "from", "are",
+    "was", "were", "what", "when", "how", "why", "who", "not", "but", "can",
+    "will", "just", "they", "them", "then", "than", "here", "there", "out",
+    "и", "в", "на", "я", "ты", "он", "она", "мы", "вы", "они", "что", "как",
+    "по", "у", "к", "о", "от", "до", "за", "из", "со", "же", "бы", "а", "или",
+}
+
+EMOJI_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u2764\u2705\u274C]+"
+)
+
+LEET_MAP = {"a": "4", "e": "3", "i": "1", "o": "0", "s": "5", "t": "7", "b": "8", "g": "9"}
+MIRROR_MAP = {
+    "a": "ɒ", "b": "d", "c": "ɔ", "d": "b", "e": "ɘ", "f": "ʇ", "g": "ɓ", "h": "ɥ",
+    "j": "ɾ", "k": "ʞ", "l": "l", "m": "ɯ", "n": "u", "p": "d", "q": "b", "r": "ɹ",
+    "t": "ʇ", "u": "n", "v": "ʌ", "w": "ʍ", "x": "x", "y": "ʎ", "z": "z",
+}
+ZALGO_CHARS = list(
+    "̖̗̘̙̜̝̞̟̠̤̥̦̩̪̫̬̭̮̯̰̱̲̳̹̺̻̼̽̾̿̀́̈́͂̓ͅ"
+)
+
+RU_EN = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "zh",
+    "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "c",
+    "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e",
+    "ю": "yu", "я": "ya",
+}
+
+
+# Кавайные словарные замены (русский + латиница)
+KAWAII_WORDS = {
+    "привет": "пpиветик", "пока": "пока-пока", "пока-пока": "пока-пока-пока",
+    "да": "да-да", "нет": "нет-нет", "хорошо": "хорошо-о", "хорошая": "хорошенькая",
+    "хороший": "хорошенький", "спасибо": "пасибки", "спасибо!": "пасибки!",
+    "я": "я~", "ты": "ты~", "ты?": "ты~?", "мне": "мне~",
+    "очень": "очень-очень", "сильно": "сильно-сильно", "уже": "уже-уже",
+    "сейчас": "щас", "прям": "прям-прям", "давай": "давай-давай",
+    "люблю": "люблю-ю", "скучаю": "скучаю-ю", "ку": "ку-ку",
+    "мама": "мамочка", "папа": "папочка", "брат": "братик", "сестра": "сестрёнка",
+    "друг": "дружок", "подруга": "подружка", "кот": "котик", "собака": "собачка",
+    "мир": "мир-мир", "все": "всё-всё", "всё": "всё-всё",
+    "понял": "понял-я", "поняла": "поняла-а", "работа": "работка",
+    "еда": "едка", "вкусно": "вкуснотище", "класс": "классик",
+    "супер": "супер-дупер", "круто": "крутотень", "вау": "вааау",
+    "ого": "ого-ого", "увы": "увы-увы", "ой": "ой-ой", "эй": "эй-эй",
+}
+
+# Слова, к которым НЕЛЬЗЯ приклеивать -ик (исключения)
+KAWAII_NO_SUFFIX = {
+    "человек", "люди", "мир", "день", "год", "час", "раз", "конец", "след",
+    "как", "для", "это", "или", "при", "над", "под", "без", "про", "все",
+    "его", "её", "их", "мой", "твой", "свой", "чей", "был", "быть", "мочь",
+    "идти", "сказать", "сделать", "знать", "видеть", "хотеть", "думать",
+    "очень", "сейчас", "сегодня", "вчера", "завтра", "всегда", "никогда",
+    "тоже", "также", "опять", "снова", "почти", "совсем", "немного",
+}
+
+KAWAII_KAOMOJI = [
+    ">w<", "(◕ᴗ◕✿)", "(◕‿◕)", "≧◡≦", "˘ᵕ˘", "✧ω✧", "(｡♥‿♥｡)",
+    "ʕ•ᴥ•ʔ", "(づ｡◕‿‿◕｡)づ", "ヾ(•ω•`)o", "^~^", "(´,,•ω•,,)♡",
+]
+
+KAWAII_KAO_START = ["🌸", "✨", "💕", "🎀", "🌷", "🫧"]
+
+RU_CONSONANTS = "бвгджзклмнпрстфхцчшщ"
+
+
+def kawaii_transform(text: str) -> str:
+    """Делает текст по-кавайному: работает и для русского, и для латиницы."""
+    # 1) Словарные замены (по словам, сохраняем регистр)
+    out_words = []
+    for w in text.split(" "):
+        # выделяем пунктуацию в конце
+        core = w.rstrip(".,!?:;")
+        punct = w[len(core):]
+        key = core.lower()
+        if key in KAWAII_WORDS:
+            repl = KAWAII_WORDS[key]
+            if core[:1].isupper():
+                repl = repl[:1].upper() + repl[1:]
+            out_words.append(repl + punct)
+            continue
+        # 2) Суффикс -ик к подходящим существительным
+        if (
+            3 <= len(core) <= 7
+            and key not in KAWAII_NO_SUFFIX
+            and core[-1:].lower() in RU_CONSONANTS
+            and not any(ch in key for ch in "ъь")
+            and punct in ("", ".", ",", "!", "?")
+        ):
+            add = "ек" if key[-1] in "гкх" else "ик"
+            new = core + add
+            if core[:1].isupper():
+                new = new[:1].upper() + new[1:]
+            out_words.append(new + punct)
+            continue
+        out_words.append(w)
+    result = " ".join(out_words)
+
+    # 3) Латинский uwu: r→w, l→w, th→d (URL/почту не трогаем)
+    parts = re.split(r"(https?://\S+|www\.\S+|\b[\w.+-]+@[\w-]+\.[\w.]+\b)", result)
+
+    def _uwu_char(ch: str) -> str:
+        if ch in "rR":
+            return "w" if ch == "r" else "W"
+        if ch in "lL":
+            return "w" if ch == "l" else "W"
+        return ch
+
+    for i in range(0, len(parts), 2):
+        chunk = parts[i]
+        chunk = "".join(_uwu_char(c) for c in chunk)
+        parts[i] = chunk.replace("th", "d").replace("TH", "D")
+    result = "".join(parts)
+
+    # 4) Пунктуация: кавайные хвостики (точки не трогаем — там числа и ссылки)
+    result = result.replace("!", " 💕!").replace("?", " >_<?")
+
+    # 5) Kaomoji + эмодзи-обвес
+    start = random.choice(KAWAII_KAO_START)
+    kao = random.choice(KAWAII_KAOMOJI)
+    return f"{start} {result.strip()} {kao}~"
+
+
+def format_text(text: str, mode: str) -> str:
+    if mode == "bold":
+        return f"*{text}*"
+    if mode == "italic":
+        return f"_{text}_"
+    if mode == "monospace":
+        return f"`{text}`"
+    if mode == "underline":
+        return f"__{text}__"
+    if mode == "leet":
+        return "".join(LEET_MAP.get(c.lower(), c) for c in text)
+    if mode == "mirror":
+        return "".join(MIRROR_MAP.get(c.lower(), c) for c in text[::-1])
+    if mode == "zalgo":
+        out = ""
+        for ch in text:
+            out += ch
+            if random.random() > 0.5:
+                out += random.choice(ZALGO_CHARS)
+            if random.random() > 0.7:
+                out += random.choice(ZALGO_CHARS)
+        return out
+    if mode == "slutter":
+        out = []
+        for i, ch in enumerate(text):
+            out.append(ch)
+            if random.random() > 0.6 and i < len(text) - 1:
+                out.append(ch)
+        return "".join(out)
+    if mode == "kawaii":
+        return kawaii_transform(text)
+    return text
+
+
+def get_reply_text(message: Message) -> str | None:
+    if message.reply_to_message:
+        return message.reply_to_message.text or message.reply_to_message.caption
+    return None
+
+
+def get_target(message: Message):
+    """Автор ответа, иначе в ЛС — собеседник (чат), иначе — отправитель."""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        return message.reply_to_message.from_user
+    chat = getattr(message, "chat", None)
+    sender = getattr(message, "from_user", None)
+    if chat is not None and getattr(chat, "type", None) == "private":
+        if sender is None or chat.id != sender.id:
+            return chat
+    return sender
+
+
+# ============================================================
+# OSINT / .dox — только открытые данные (без баз утечек)
+# ============================================================
+
+_DOX_PHONE_RE = re.compile(r"^\+?[\d\s\-()]{10,18}$")
+_DOX_UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept-Language": "ru,en;q=0.8",
+}
+# name, url, negative markers (страница-заглушка)
+_DOX_SITES = (
+    ("GitHub", "https://github.com/{u}", ("page not found", "not found · github")),
+    ("GitLab", "https://gitlab.com/{u}", ("page not found",)),
+    ("Reddit", "https://www.reddit.com/user/{u}/", ("nobody on reddit goes by that name",)),
+    ("Instagram", "https://www.instagram.com/{u}/", ("sorry, this page isn",)),
+    ("TikTok", "https://www.tiktok.com/@{u}", ("couldn't find this account",)),
+    ("X (Twitter)", "https://x.com/{u}", ("this account doesn", "account doesn’t exist")),
+    ("YouTube", "https://www.youtube.com/@{u}", ("this page isn't available",)),
+    ("Twitch", "https://www.twitch.tv/{u}", ("404",)),
+    ("Steam", "https://steamcommunity.com/id/{u}", ("specified profile could not be found",)),
+    ("VK", "https://vk.com/{u}", ("page not found", "страница не найдена")),
+    ("Pinterest", "https://www.pinterest.com/{u}/", ("page not found",)),
+    ("Spotify", "https://open.spotify.com/user/{u}", ("page not found",)),
+    ("SoundCloud", "https://soundcloud.com/{u}", ("we can't find that user",)),
+    ("Behance", "https://www.behance.net/{u}", ("page not found",)),
+    ("Dribbble", "https://dribbble.com/{u}", ("page not found",)),
+    ("Medium", "https://medium.com/@{u}", ("page not found",)),
+    ("DeviantArt", "https://www.deviantart.com/{u}", ("page not found",)),
+    ("Flickr", "https://www.flickr.com/people/{u}/", ("page not found",)),
+    ("Keybase", "https://keybase.io/{u}", ("page not found",)),
+    ("HackerNews", "https://news.ycombinator.com/user?id={u}", ("no such user",)),
+    ("LeetCode", "https://leetcode.com/{u}/", ("page not found",)),
+    ("Codeforces", "https://codeforces.com/profile/{u}", ("not found",)),
+    ("PyPI", "https://pypi.org/user/{u}/", ("page not found",)),
+    ("npm", "https://www.npmjs.com/~{u}", ("page not found",)),
+    ("Docker Hub", "https://hub.docker.com/u/{u}", ("not found",)),
+    ("About.me", "https://about.me/{u}", ("page not found",)),
+    ("Linktree", "https://linktr.ee/{u}", ("page you’re looking for", "page you're looking for")),
+)
+
+_DOX_CROSS = (
+    "t.me/{h}", "telegram.me/{h}", "github.com/{h}", "gitlab.com/{h}",
+    "instagram.com/{h}", "x.com/{h}", "twitter.com/{h}", "vk.com/{h}",
+    "reddit.com/user/{h}", "twitch.tv/{h}", "tiktok.com/@{h}",
+    "youtube.com/@{h}", "soundcloud.com/{h}", "pinterest.com/{h}",
+    "behance.net/{h}", "dribbble.com/{h}", "keybase.io/{h}",
+)
+
+
+def _dox_names(*parts) -> list[str]:
+    out: list[str] = []
+    for p in parts:
+        p = (p or "").strip().lower()
+        if not p:
+            continue
+        full = " ".join(p.split())
+        if full and not full.isdigit() and len(full) >= 3:
+            out.append(full)
+        for w in re.split(r"[^\w]+", p):
+            if len(w) >= 3 and not w.isdigit() and w not in ("the", "and", "бот"):
+                out.append(w)
+    seen, res = set(), []
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            res.append(x)
+    return res
+
+
+def _dox_extract_links(html_text: str) -> set[str]:
+    raw = re.findall(r'href=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
+    links = set()
+    for l in raw:
+        l = l.strip().lower()
+        if l.startswith("//"):
+            l = "https:" + l
+        if l.startswith("http"):
+            links.add(l)
+    return links
+
+
+def _dox_verify(html_text: str, url: str, names: list[str],
+                handles: set[str]) -> tuple[bool, list[str]]:
+    """100%-подтверждение: совпадение имени + перекрёстная ссылка
+    на другой известный аккаунт (или минимум 2 разные ссылки)."""
+    host = urlparse(url).netloc.lower().replace("www.", "")
+    slug = urlparse(url).path.strip("/").split("/")[-1].lstrip("@").lower()
+    low = (html_text or "").lower()
+    hits = sorted({n for n in names if len(n) >= 3 and n in low})
+    links = _dox_extract_links(low)
+    cross: set[str] = set()
+    for h in handles:
+        h = h.lower().lstrip("@")
+        if len(h) < 3:
+            continue
+        for pat in _DOX_CROSS:
+            needle = pat.format(h=h)
+            if not any(needle in l for l in links):
+                continue
+            dom = needle.split("/")[0]
+            if dom in host and h == slug:
+                continue
+            cross.add(needle)
+    proofs = []
+    if hits:
+        proofs.append("имя: " + ", ".join(hits[:3]))
+    if cross:
+        proofs.append("ссылки: " + ", ".join(sorted(cross)[:4]))
+    confirmed = bool(hits and cross) or len(cross) >= 2
+    return confirmed, proofs
+
+
+def _dox_phone_report(raw: str) -> list[str]:
+    digits = re.sub(r"\D", "", raw or "")
+    if not 10 <= len(digits) <= 15:
+        return ["⚠️ Не похоже на номер телефона."]
+    lines = [f"📱 Номер: {raw.strip()}"]
+    try:
+        import phonenumbers
+        from phonenumbers import carrier, geocoder, timezone
+
+        num = phonenumbers.parse(raw, "RU")
+        if phonenumbers.is_valid_number(num):
+            fmt = phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+            region = geocoder.description_for_number(num, "ru") or \
+                phonenumbers.region_code_for_number(num) or "—"
+            oper = carrier.name_for_number(num, "ru") or "—"
+            tz = ", ".join(timezone.time_zones_for_number(num)) or "—"
+            lines += [
+                f"├ Формат: {fmt}",
+                f"├ Регион: {region}",
+                f"├ Оператор: {oper}",
+                f"└ Часовой пояс: {tz}",
+            ]
+        else:
+            lines.append("└ Номер невалиден по справочнику libphonenumber")
+    except Exception:
+        lines.append("└ Только формат (phonenumbers недоступен)")
+    lines.append("🔒 По базам утечек и «номерным базам» не ищу: это персональные данные.")
+    return lines
+
+
+async def _dox_fetch(url: str, timeout: float = 7, limit: int = 400_000) -> tuple[int, str]:
+    try:
+        async with aiohttp.ClientSession(headers=_DOX_UA) as sess:
+            async with sess.get(
+                url, timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=True,
+            ) as r:
+                body = await r.content.read(limit)
+                return r.status, body.decode("utf-8", "replace")
+    except Exception:
+        return 0, ""
+
+
+async def _dox_tg_names(username: str) -> list[str]:
+    status, body = await _dox_fetch(f"https://t.me/{username}", timeout=6)
+    if status != 200:
+        return []
+    m = re.search(r'og:title"\s+content="([^"]+)"', body)
+    return _dox_names(html.unescape(m.group(1))) if m else []
+
+
+async def _dox_cli_candidates(username: str) -> tuple[list[tuple[str, str]], str]:
+    """Опционально Sherlock/Maigret: только как источник кандидатов."""
+    found: dict[str, str] = {}
+    used = []
+    for name, args in (
+        ("maigret", ["maigret", username, "--json", "simple", "--no-color",
+                     "--no-progressbar", "--timeout", "10"]),
+        ("sherlock", ["sherlock", username, "--print-found", "--no-color",
+                      "--timeout", "10"]),
+    ):
+        exe = shutil.which(args[0])
+        if not exe:
+            continue
+        used.append(name)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe, *args[1:],
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=75)
+            text = (out or b"").decode("utf-8", "replace")
+        except Exception:
+            continue
+        urls = []
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and isinstance(data.get("results"), dict):
+                for site, info in data["results"].items():
+                    if not isinstance(info, dict):
+                        continue
+                    st = info.get("status")
+                    if isinstance(st, dict):
+                        st = st.get("status")
+                    if str(st).lower() not in ("claimed", "found", "200", "true"):
+                        continue
+                    u = info.get("url_user") or info.get("url_main")
+                    if u:
+                        urls.append((site, u))
+        except Exception:
+            for line in text.splitlines():
+                u = ""
+                if line.strip().startswith("http"):
+                    u = line.strip().split()[0]
+                elif "http" in line and "]" in line:
+                    m = re.search(r"https?://\S+", line)
+                    u = m.group(0) if m else ""
+                if u:
+                    urls.append((urlparse(u).netloc.replace("www.", ""), u))
+        for site, u in urls:
+            found.setdefault(u.rstrip("/"), site)
+    note = ("🛠 Sherlock/Maigret: " + (", ".join(used) if used else "не установлены (использую встроенный список сайтов)"))
+    return [(s, u) for u, s in found.items()], note
+
+
+async def _dox_collect(username: str, names: list[str], handles: set[str]
+                       ) -> tuple[list[tuple[str, str, list[str]]], int, int, str]:
+    """Возвращает (подтверждённые, проверено сайтов, кандидатов, заметка CLI)."""
+    candidates: list[tuple[str, str]] = []
+    cli_found, cli_note = await _dox_cli_candidates(username)
+    seen_urls: set[str] = set()
+    for site, url in cli_found:
+        if url not in seen_urls:
+            seen_urls.add(url)
+            candidates.append((site, url))
+
+    sem = asyncio.Semaphore(6)
+
+    async def _check_site(site: str, url: str):
+        async with sem:
+            status, body = await _dox_fetch(url)
+        if status != 200 or len(body) < 400:
+            return None
+        low = body.lower()
+        for neg in _DOX_NEG.get(site, ()):
+            if neg in low:
+                return None
+        return (site, url, body)
+
+    async def _check_any(site: str, url: str):
+        async with sem:
+            status, body = await _dox_fetch(url)
+        if status != 200 or len(body) < 400:
+            return None
+        return (site, url, body)
+
+    jobs = [_check_site(s, u.format(u=username)) for s, u, _ in _DOX_SITES]
+    checked = sum(1 for _ in _DOX_SITES)
+    for s, u in candidates:
+        jobs.append(_check_any(s, u))
+        checked += 1
+    pages = await asyncio.gather(*jobs)
+    pages = [p for p in pages if p]
+
+    confirmed: list[tuple[str, str, list[str]]] = []
+    seen_confirmed = set()
+    for site, url, body in pages:
+        ok, proofs = _dox_verify(body, url, names, handles)
+        if ok and url not in seen_confirmed:
+            seen_confirmed.add(url)
+            confirmed.append((site, url, proofs))
+    confirmed.sort(key=lambda t: t[0].lower())
+    return confirmed, checked, len(pages), cli_note
+
+
+_DOX_NEG = {name: neg for name, _url, neg in _DOX_SITES}
+
+
+# ============================================================
+# WEATHER (wttr.in -> met.no -> open-meteo)
+# ============================================================
+
+WMO_CODES_RU = {
+    0: "Ясно", 1: "Преимущественно ясно", 2: "Переменная облачность", 3: "Пасмурно",
+    45: "Туман", 48: "Изморозь",
+    51: "Слабая морось", 53: "Морось", 55: "Сильная морось",
+    56: "Ледяная морось", 57: "Сильная ледяная морось",
+    61: "Небольшой дождь", 63: "Дождь", 65: "Сильный дождь",
+    66: "Ледяной дождь", 67: "Сильный ледяной дождь",
+    71: "Небольшой снег", 73: "Снег", 75: "Сильный снег", 77: "Снежные зёрна",
+    80: "Ливень", 81: "Сильный ливень", 82: "Очень сильный ливень",
+    85: "Снегопад", 86: "Сильный снегопад",
+    95: "Гроза", 96: "Гроза с градом", 99: "Сильная гроза с градом",
+}
+
+METNO_SYMBOLS_RU = {
+    "clearsky": "Ясно", "fair": "Малооблачно", "partlycloudy": "Переменная облачность",
+    "cloudy": "Облачно", "fog": "Туман",
+    "lightrain": "Небольшой дождь", "rain": "Дождь", "heavyrain": "Сильный дождь",
+    "lightrainshowers": "Небольшой ливень", "rainshowers": "Ливень",
+    "heavyrainshowers": "Сильный ливень",
+    "lightsleet": "Небольшой мокрый снег", "sleet": "Мокрый снег",
+    "lightsnow": "Небольшой снег", "snow": "Снег", "heavysnow": "Сильный снег",
+    "lightsnowshowers": "Небольшой снегопад", "snowshowers": "Снегопад",
+    "rainandthunder": "Дождь с грозой", "thunderstorm": "Гроза",
+    "sleetandthunder": "Мокрый снег с грозой", "snowandthunder": "Снег с грозой",
+}
+
+_UA = {"User-Agent": "SaveModBot/1.0 (https://t.me/SavemodKopiy_bot)"}
+
+
+async def geocode_city(city: str) -> tuple[float, float] | None:
+    """Координаты города: open-meteo geocoding, затем Nominatim (OSM)."""
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 1, "language": "ru", "format": "json"},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                geo = await resp.json()
+            results = geo.get("results") or []
+            if results:
+                return float(results[0]["latitude"]), float(results[0]["longitude"])
+    except Exception:
+        pass
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": city, "format": "json", "limit": 1},
+                headers=_UA,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                data = await resp.json()
+            if data:
+                return float(data[0]["lat"]), float(data[0]["lon"])
+    except Exception:
+        pass
+    return None
+
+
+async def fetch_weather(city: str) -> dict | None:
+    """Погода по городу: wttr.in -> met.no -> open-meteo.
+
+    Возвращает {"temp", "feels", "desc", "wind", "humidity", "source"} или None.
+    """
+    # 1) wttr.in — умеет город сам
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"https://wttr.in/{city}?format=j1&lang=ru",
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    payload = json.loads(await resp.text())
+                    cur = payload["current_condition"][0]
+                    desc = cur["weatherDesc"][0]["value"]
+                    ru = cur.get("lang_ru")
+                    if ru:
+                        desc = ru[0]["value"]
+                    return {
+                        "temp": cur["temp_C"], "feels": cur["FeelsLikeC"],
+                        "desc": desc, "wind": cur["windspeedKmph"],
+                        "humidity": cur["humidity"], "source": "wttr.in",
+                    }
+    except Exception:
+        pass
+
+    coords = None
+    for source_num in (2, 3):
+        if source_num == 2:
+            # 2) met.no (нужны координаты)
+            if coords is None:
+                coords = await geocode_city(city)
+            if not coords:
+                continue
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+                        params={"lat": coords[0], "lon": coords[1]},
+                        headers=_UA,
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json()
+                ts = (data.get("properties") or {}).get("timeseries") or []
+                if not ts:
+                    continue
+                now = ts[0]["data"]
+                inst = now["instant"]["details"]
+                temp = inst.get("air_temperature")
+                if temp is None:
+                    continue
+                desc = "—"
+                for key in ("next_1_hours", "next_6_hours"):
+                    summary = (now.get(key) or {}).get("summary") or {}
+                    code = summary.get("symbol_code")
+                    if code:
+                        desc = METNO_SYMBOLS_RU.get(code.split("_")[0], code)
+                        break
+                return {
+                    "temp": round(temp), "feels": round(temp), "desc": desc,
+                    "wind": round((inst.get("wind_speed") or 0) * 3.6),
+                    "humidity": round(inst.get("relative_humidity") or 0),
+                    "source": "met.no",
+                }
+            except Exception:
+                continue
+        else:
+            # 3) open-meteo
+            if coords is None:
+                coords = await geocode_city(city)
+            if not coords:
+                continue
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://api.open-meteo.com/v1/forecast",
+                        params={
+                            "latitude": coords[0], "longitude": coords[1],
+                            "current": "temperature_2m,relative_humidity_2m,"
+                                       "apparent_temperature,weather_code,wind_speed_10m",
+                            "timezone": "auto",
+                        },
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ) as resp:
+                        data = await resp.json()
+                cur = data.get("current") or {}
+                if "temperature_2m" not in cur:
+                    continue
+                return {
+                    "temp": round(cur.get("temperature_2m", 0)),
+                    "feels": round(cur.get("apparent_temperature", 0)),
+                    "desc": WMO_CODES_RU.get(cur.get("weather_code", 0), "—"),
+                    "wind": round(cur.get("wind_speed_10m", 0)),
+                    "humidity": cur.get("relative_humidity_2m", "—"),
+                    "source": "open-meteo",
+                }
+            except Exception:
+                continue
+    return None
+
+
+# ============================================================
+# HISTORY STATS (.history)
+# ============================================================
+
+def _parse_ts(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def _fmt_dur(secs: float) -> str:
+    secs = int(secs)
+    if secs < 60:
+        return f"{secs} сек"
+    if secs < 3600:
+        return f"{secs // 60} мин"
+    return f"{secs // 3600} ч {(secs % 3600) // 60} мин"
+
+
+def _median(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    v = sorted(vals)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+_EMOJI_SINGLE_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF]{2}|[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u2764\u2705\u274C]"
+)
+
+
+_GREEN_RE = re.compile(
+    r"\b(?:любл\w*|скуча\w*|обним\w*|целу\w*|нежн\w*|спасиб\w*|молод\w*|"
+    r"умниц\w*|умничк\w*|красив\w*|солнышк\w*|зайк\w*|котик\w*|родн\w*|"
+    r"горжусь|береги\w*|отдохн\w*|поешь|поел\w*|дорог\w*|прекрасн\w*|"
+    r"восхит\w*|супер|круто|класс\w*|вау|ого|приятн\w*|лучш(?:ая|ий|ее|ие)|"
+    r"радост\w*|мил(?:ая|ый|ое|ые|о)|как\s+ты|ты\s+как|как\s+дела|"
+    r"как\s+прош\w*|доброе\s+утро|спокойной\s+ночи|хорошего\s+дня)\b",
+    re.IGNORECASE,
+)
+_RED_RE = re.compile(
+    r"\b(?:отстань|заткнись|надоел\w*|бесишь|достал\w*|не\s+пиши|не\s+сейчас|"
+    r"не\s+до\s+тебя|мне\s+некогда|уйди|пофиг|всё\s+равно|все\s+равно|"
+    r"тупая|тупой|дурак\w*|дура\b|идиот\w*|хватит|не\s+хочу\s+общаться)\b",
+    re.IGNORECASE,
+)
+_WARM_EMOJI = set("❤️💕💖💗💓💞💘💝💟🥰😍😘🤗😊☺😚😙😻💋🌹💐🎁😌")
+_COLD_EMOJI = set("😒🙄😑😐😕🙁☹🥶💩🤡👎")
+_DRY_WORDS = {"ок", "окей", "ok", "okay", "ага", "угу", "ясно", "понятно",
+              "норм", "ладно", "мда", "ну", "да", "нет", "хз"}
+
+
+def _green_score(text: str) -> int:
+    if not text:
+        return 0
+    score = sum(1 for _ in _GREEN_RE.finditer(text))
+    score += sum(1 for e in _EMOJI_SINGLE_RE.findall(text) if e in _WARM_EMOJI)
+    return score
+
+
+def _red_score(text: str) -> int:
+    if not text:
+        return 0
+    score = sum(1 for _ in _RED_RE.finditer(text))
+    score += sum(1 for e in _EMOJI_SINGLE_RE.findall(text) if e in _COLD_EMOJI)
+    return score
+
+
+def _is_dry(text: str) -> bool:
+    t = re.sub(r"[^\w\s]", "", (text or "").lower()).strip()
+    return t in _DRY_WORDS
+
+
+def _quote(text: str, n: int = 60, frag: str | None = None) -> str:
+    """Цитата с окном вокруг найденного фрагмента (а не обрезка с начала)."""
+    t = " ".join((text or "").split())
+    if len(t) <= n:
+        return t
+    if frag:
+        i = t.lower().find(frag.lower())
+        if i >= 0:
+            start = max(0, i - n // 3)
+            end = min(len(t), start + n)
+            start = max(0, end - n)
+            pre = "…" if start > 0 else ""
+            post = "…" if end < len(t) else ""
+            return pre + t[start:end].strip() + post
+    return t[:n - 1] + "…"
+
+
+def history_flags_report(messages: list[dict], owner_id: int | None = None) -> str:
+    """Локальный поиск green/red flags (без ИИ). Возвращает готовый блок или ''."""
+    if not messages:
+        return ""
+    seq: list[tuple[datetime | None, int, str]] = []
+    people: dict[int, str] = {}
+    name_counts: dict[str, int] = {}
+
+    for m in messages:
+        try:
+            uid = int(m.get("sender_id") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        name = str(m.get("sender_name") or "").strip()
+        if not name or name.isdigit():
+            name = "Аноним" if uid == 0 else name
+        if uid not in people or (name and people[uid].isdigit()):
+            people[uid] = name
+        seq.append((_parse_ts(m.get("created_at")), uid, m.get("text") or ""))
+
+    for nm in people.values():
+        name_counts[nm] = name_counts.get(nm, 0) + 1
+
+    def _label(uid: int) -> str:
+        if owner_id and uid == owner_id:
+            return "Ты"
+        nm = people.get(uid) or "Аноним"
+        if name_counts.get(nm, 0) > 1 and uid:
+            nm = f"{nm} (…{str(uid)[-3:]})"
+        return nm
+
+    seq.sort(key=lambda x: x[0] or datetime.min)
+
+    green_moments, red_moments = [], []
+    p_ts, p_uid, p_text, p_green, p_frag = None, None, "", 0, None
+    for ts, uid, text in seq:
+        g = _green_score(text)
+        r = _red_score(text)
+        dry = _is_dry(text)
+        frag = None
+        gm = _GREEN_RE.search(text) if g else None
+        if gm:
+            frag = gm.group(0)
+        rm = _RED_RE.search(text) if r else None
+        if rm:
+            frag = rm.group(0)
+        gap = (ts - p_ts).total_seconds() if (ts and p_ts) else None
+        if r or dry:
+            if (p_uid is not None and p_uid != uid and gap is not None
+                    and gap <= HISTORY_SESSION_GAP
+                    and (p_green or len(p_text) >= 80)):
+                red_moments.append({
+                    "score": r + 1, "uid": uid, "text": text, "ts": ts,
+                    "prev": p_text, "frag": frag, "pfrag": p_frag,
+                })
+            elif r:
+                red_moments.append({
+                    "score": r, "uid": uid, "text": text, "ts": ts,
+                    "prev": None, "frag": frag, "pfrag": None,
+                })
+        if g:
+            green_moments.append({
+                "score": g, "uid": uid, "text": text, "ts": ts,
+                "prev": None, "frag": frag, "pfrag": None,
+            })
+        p_ts, p_uid, p_text, p_green, p_frag = ts, uid, text, g, frag
+
+    def _pick(moments: list, per_person: int = 2, total_cap: int = 3) -> list:
+        out, cnt = [], {}
+        for m in sorted(
+            moments,
+            key=lambda x: (-x["score"], -(x["ts"].timestamp() if x["ts"] else 0)),
+        ):
+            uid = m["uid"]
+            if cnt.get(uid, 0) >= per_person:
+                continue
+            out.append(m)
+            cnt[uid] = cnt.get(uid, 0) + 1
+            if len(out) >= total_cap:
+                break
+        return sorted(out, key=lambda x: x["ts"] or datetime.min)
+
+    green_top = _pick(green_moments)
+    red_top = _pick(red_moments)
+    lines = []
+    if green_top or red_top:
+        lines.append("🚩 Флаги в переписке:")
+        if green_top:
+            lines.append("🟢 Тёплые моменты:")
+            for m in green_top:
+                when = f" · {m['ts']:%d.%m %H:%M}" if m["ts"] else ""
+                lines.append(
+                    f"  {_label(m['uid'])}: «{_quote(m['text'], 60, m['frag'])}»{when}"
+                )
+        if red_top:
+            lines.append("🔴 Холодные моменты:")
+            for m in red_top:
+                when = f" · {m['ts']:%d.%m %H:%M}" if m["ts"] else ""
+                if m["prev"]:
+                    lines.append(
+                        f"  {_label(m['uid'])}: «{_quote(m['text'], 30, m['frag'])}» "
+                        f"в ответ на «{_quote(m['prev'], 60, m['pfrag'])}»{when}"
+                    )
+                else:
+                    lines.append(
+                        f"  {_label(m['uid'])}: «{_quote(m['text'], 60, m['frag'])}»{when}"
+                    )
+        if not green_top:
+            lines.append("🟢 Тёплых моментов не нашлось.")
+        if not red_top:
+            lines.append("🔴 Холодных моментов не нашлось.")
+    else:
+        lines.append("🚩 Флагов не найдено — общение ровное.")
+    return "\n".join(lines)
+
+
+def _bar(v: int, vmax: int, width: int = 10) -> str:
+    if vmax <= 0:
+        return "░" * width
+    filled = max(0, min(width, round(width * v / vmax)))
+    return "█" * filled + "░" * (width - filled)
+
+
+_HEAT = "·░▒▓█"
+
+
+def _heat_cell(v: int, vmax: int) -> str:
+    if v <= 0 or vmax <= 0:
+        return "·"
+    lvl = 1 + min(3, int(4 * v / vmax))
+    return _HEAT[lvl]
+
+
+async def _send_report(sender, text: str, parse_mode: str | None = "HTML",
+                       limit: int = 3500):
+    """Шлёт отчёт по границам абзацев, чтобы не рвать <pre>-блоки."""
+    buf = ""
+    for block in text.split("\n\n"):
+        while len(block) > limit:
+            head, block = block[:limit], block[limit:]
+            if buf:
+                await sender.send(buf, parse_mode=parse_mode)
+                buf = ""
+                await asyncio.sleep(0.15)
+            await sender.send(head, parse_mode=parse_mode)
+            await asyncio.sleep(0.15)
+        cand = (buf + "\n\n" + block) if buf else block
+        if len(cand) > limit and buf:
+            await sender.send(buf, parse_mode=parse_mode)
+            await asyncio.sleep(0.15)
+            buf = block
+        else:
+            buf = cand
+    if buf:
+        await sender.send(buf, parse_mode=parse_mode)
+
+
+def build_history_stats(messages: list[dict], owner_id: int | None = None,
+                        source: str = "db", meta: dict | None = None,
+                        include_flags: bool = True) -> str:
+    """Подробная статистика переписки по фактической выборке (без ИИ).
+
+    Возвращает HTML-текст: обычные строки + <pre>-графики (моноширинно).
+    Доли считаются от фактического числа сообщений — без экстраполяций.
+    """
+    if not messages:
+        return (
+            "📭 История пока пуста.\n\n"
+            "Бот начал собирать переписку с момента подключения — "
+            "напиши `.history` позже, чтобы увидеть статистику."
+        )
+
+    total = len(messages)
+    people: dict[int, dict] = {}
+    seq: list[tuple[datetime | None, int, str]] = []
+    words: dict[str, int] = {}
+    emojis: dict[str, int] = {}
+    hours: dict[int, int] = {}
+    day_counts: dict = {}
+    weekday_counts = [0] * 7
+    heat = [[0] * 6 for _ in range(7)]
+    del_total = 0
+    short_n = 0
+    long_n = 0
+    longest = None
+
+    def _person(uid: int, name: str) -> dict:
+        if uid not in people:
+            people[uid] = {
+                "name": name or "Аноним", "count": 0, "chars": 0,
+                "init": 0, "resp": [], "questions": 0,
+                "deleted": 0, "dbl": 0,
+            }
+        elif name and (people[uid]["name"].isdigit() or people[uid]["name"] == "Аноним"):
+            people[uid]["name"] = name
+        return people[uid]
+
+    for m in messages:
+        try:
+            uid = int(m.get("sender_id") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        name = str(m.get("sender_name") or "").strip()
+        if not name or name.isdigit():
+            name = "Аноним" if uid == 0 else name
+        text = m.get("text") or ""
+        ts = _parse_ts(m.get("created_at"))
+        p = _person(uid, name)
+        p["count"] += 1
+        p["chars"] += len(text)
+        if "?" in text:
+            p["questions"] += 1
+        try:
+            is_deleted = int(m.get("deleted") or 0)
+        except (TypeError, ValueError):
+            is_deleted = 0
+        if is_deleted:
+            p["deleted"] += 1
+            del_total += 1
+        if len(text) < 15:
+            short_n += 1
+        if len(text) >= 80:
+            long_n += 1
+        if longest is None or len(text) > longest["len"]:
+            longest = {"len": len(text), "uid": uid, "text": text}
+        if ts is not None:
+            hours[ts.hour] = hours.get(ts.hour, 0) + 1
+            day_counts[ts.date()] = day_counts.get(ts.date(), 0) + 1
+            weekday_counts[ts.weekday()] += 1
+            heat[ts.weekday()][min(5, ts.hour // 4)] += 1
+        for w in re.findall(r"[а-яёa-z0-9']+", text.lower()):
+            if len(w) >= 3 and w not in HISTORY_STOPWORDS and not w.isdigit():
+                words[w] = words.get(w, 0) + 1
+        for em in _EMOJI_SINGLE_RE.findall(text):
+            emojis[em] = emojis.get(em, 0) + 1
+        seq.append((ts, uid, text))
+
+    seq.sort(key=lambda x: x[0] or datetime.min)
+
+    # Диалоги (сессии), ответы и «двойные» сообщения
+    total_init = 0
+    prev_ts, prev_uid = None, None
+    sess_lens: list[int] = []
+    cur_len = 0
+    for ts, uid, _text in seq:
+        gap = (ts - prev_ts).total_seconds() if (ts and prev_ts) else None
+        if prev_uid is None or (gap is not None and gap > HISTORY_SESSION_GAP):
+            if cur_len:
+                sess_lens.append(cur_len)
+            cur_len = 1
+            people[uid]["init"] += 1
+            total_init += 1
+        else:
+            cur_len += 1
+            if prev_uid == uid:
+                people[uid]["dbl"] += 1
+            elif gap is not None and gap <= HISTORY_SESSION_GAP:
+                people[uid]["resp"].append(gap)
+        prev_ts, prev_uid = ts, uid
+    if cur_len:
+        sess_lens.append(cur_len)
+
+    ranked = sorted(people.items(), key=lambda kv: -kv[1]["count"])
+
+    def _share(v: int, whole: int) -> int:
+        return round(100 * v / whole) if whole else 0
+
+    name_counts: dict[str, int] = {}
+    for p in people.values():
+        name_counts[p["name"]] = name_counts.get(p["name"], 0) + 1
+
+    def _label(uid: int, p: dict) -> str:
+        if owner_id and uid == owner_id:
+            return "Ты"
+        nm = p["name"]
+        if name_counts.get(nm, 0) > 1 and uid:
+            nm = f"{nm} (…{str(uid)[-3:]})"
+        return html.escape(nm)
+
+    ts_list = [t for t, _, _ in seq if t]
+    lines = [f"📊 История чата — {total} {_plural(total, 'сообщение', 'сообщения', 'сообщений')}"]
+    if ts_list:
+        first_ts, last_ts = ts_list[0], ts_list[-1]
+        days = max(1, (last_ts.date() - first_ts.date()).days + 1)
+        per_day_txt = f"{total / days:.1f}".rstrip("0").rstrip(".")
+        if first_ts.year == last_ts.year:
+            period = f"{first_ts:%d.%m %H:%M} → {last_ts:%d.%m %H:%M}"
+        else:
+            period = f"{first_ts:%d.%m.%Y %H:%M} → {last_ts:%d.%m.%Y %H:%M}"
+        lines.append(f"📅 {period} · {days} дн. · ~{per_day_txt} сообщ./день")
+
+    if source == "mtproto":
+        sess = (meta or {}).get("session")
+        src = "📋 Источник: MTProto — реальная история чата"
+        if sess:
+            src += f" (сессия {html.escape(str(sess))})"
+        lines.append(src)
+        req = (meta or {}).get("requested")
+        if req and total >= req:
+            lines.append(f"   Показаны последние {total}; больше: `.history 5000`")
+    else:
+        lines.append(
+            "📋 Источник: сообщения, собранные ботом после подключения "
+            "(MTProto не подключён — это НЕ вся переписка)."
+        )
+        lines.append(
+            "   Вся история: `.mtproto <api_id> <api_hash>` + `python mtproto_login.py`"
+        )
+
+    lines.append("\n👥 Активность:")
+    for uid, p in ranked[:6]:
+        avg = p["chars"] // p["count"]
+        lines.append(
+            f"  {_label(uid, p)}: {p['count']} ({_share(p['count'], total)}%) · ср. {avg} симв."
+        )
+    if len(ranked) > 6:
+        rest = len(ranked) - 6
+        lines.append(f"  … и ещё {rest} {_plural(rest, 'участник', 'участника', 'участников')}")
+
+    if include_flags:
+        flags_text = history_flags_report(messages, owner_id)
+        if flags_text:
+            lines.append("\n" + html.escape(flags_text))
+
+    lines.append("\n💘 Кто заинтересован больше:")
+    scores = []
+    for uid, p in ranked[:6]:
+        med = _median(p["resp"]) if p["resp"] else None
+        speed = HISTORY_SESSION_GAP / (HISTORY_SESSION_GAP + med) if med is not None else 0.0
+        score = (0.40 * (p["count"] / total)
+                 + 0.35 * (p["init"] / total_init if total_init else 0)
+                 + 0.25 * speed)
+        scores.append((uid, p, score))
+    scores.sort(key=lambda t: -t[2])
+    for uid, p, score in scores:
+        pct = round(score * 100)
+        filled = max(1, min(10, round(score * 10)))
+        bar = "█" * filled + "░" * (10 - filled)
+        arrow = " ← больше вовлечён" if (uid, p, score) == scores[0] and len(scores) > 1 else ""
+        lines.append(f"  {_label(uid, p)}: {bar} {pct}%{arrow}")
+    lines.append("   формула: сообщения 40% · инициатива 35% · скорость 25%")
+
+    if len(ranked) > 1:
+        inits = sorted(ranked, key=lambda kv: -kv[1]["init"])
+        top = inits[0]
+        lines.append(
+            f"\n🎯 Кто пишет первым: {_label(*top)} — "
+            f"{top[1]['init']} из {total_init} "
+            f"{_plural(total_init, 'диалога', 'диалогов', 'диалогов')}"
+        )
+        others = " · ".join(f"{_label(uid, p)} — {p['init']}" for uid, p in inits[1:4])
+        if others:
+            lines.append(f"  Остальные: {others}")
+
+        lines.append("\n⏱ Скорость ответа (медиана):")
+        for uid, p in ranked[:6]:
+            if p["resp"]:
+                lines.append(
+                    f"  {_label(uid, p)}: ~{_fmt_dur(_median(p['resp']))} "
+                    f"({len(p['resp'])} отв.)"
+                )
+            else:
+                lines.append(f"  {_label(uid, p)}: —")
+
+    if hours:
+        windows: dict[int, int] = {}
+        for h, n in hours.items():
+            w = (h // 4) * 4
+            windows[w] = windows.get(w, 0) + n
+        w_start, w_n = max(windows.items(), key=lambda kv: kv[1])
+        night = sum(n for h, n in hours.items() if 0 <= h < 6)
+        lines.append(
+            f"\n🕐 Пик активности: {w_start:02d}:00–{w_start + 4:02d}:00 ({w_n} сообщ.) · "
+            f"ночью (0–6) {_share(night, total)}%"
+        )
+
+        def _pre(rows: list[str]) -> str:
+            return "<pre>" + "\n".join(rows) + "</pre>"
+
+        lines.append("\n📊 Графики:")
+        w4 = [sum(hours.get(h, 0) for h in range(w, w + 4)) for w in range(0, 24, 4)]
+        wm = max(w4) or 1
+        lines.append("🕓 По времени суток (4-часовые окна):")
+        lines.append(_pre([
+            f"{w:02d}–{w + 4:02d} {_bar(n, wm)} {n:>4}"
+            for w, n in zip(range(0, 24, 4), w4)
+        ]))
+
+        wd = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+        wm = max(weekday_counts) or 1
+        lines.append("📅 По дням недели:")
+        lines.append(_pre([
+            f"{wd[i]} {_bar(v, wm)} {v:>4}" for i, v in enumerate(weekday_counts)
+        ]))
+
+        hm = max(max(row) for row in heat) or 1
+        head = "   " + "".join(f"{h:>4}" for h in range(0, 24, 4))
+        heat_rows = [head]
+        for i in range(7):
+            heat_rows.append(
+                f"{wd[i]} " + "".join(f"  {_heat_cell(heat[i][j], hm)} " for j in range(6))
+            )
+        lines.append("🔥 Тепловая карта (день × время):")
+        lines.append(_pre(heat_rows))
+
+        if day_counts:
+            days_last = sorted(day_counts.items())[-7:]
+            dm = max(n for _, n in days_last) or 1
+            lines.append("📈 По дням (последние 7 с сообщениями):")
+            lines.append(_pre([
+                f"{d:%d.%m} {_bar(n, dm)} {n:>4}" for d, n in days_last
+            ]))
+
+    q_total = sum(1 for _, _, t in seq if "?" in t)
+    avg_len = sum(len(t) for _, _, t in seq) // total
+    q_by = ""
+    if len(ranked) > 1:
+        q_by = " · " + " · ".join(
+            f"{_label(uid, p)} {p['questions']}" for uid, p in ranked[:4]
+        )
+    lines.append(f"❓ Вопросов: {_share(q_total, total)}% ({q_total} из {total}){q_by}")
+    lines.append(f"📏 Средняя длина: {avg_len} симв. · диалогов (сессий): {total_init}")
+    if longest:
+        lines.append(
+            f"✍️ Коротких (<15): {_share(short_n, total)}% · "
+            f"длинных (80+): {_share(long_n, total)}% · "
+            f"максимум {longest['len']} симв. — "
+            f"{_label(longest['uid'], people[longest['uid']])}"
+        )
+    if len(ranked) > 1:
+        lines.append("🔁 Пишут подряд: " + " · ".join(
+            f"{_label(uid, p)} {_share(p['dbl'], p['count'])}%" for uid, p in ranked[:4]
+        ))
+    if sess_lens and len(sess_lens) > 1:
+        lines.append(f"🧵 Самый длинный диалог: {max(sess_lens)} сообщ.")
+    if day_counts:
+        bd, bn = max(day_counts.items(), key=lambda kv: kv[1])
+        lines.append(f"🏆 Рекорд дня: {bd:%d.%m} — {bn} сообщ.")
+    if del_total:
+        del_by = " · ".join(
+            f"{_label(uid, p)} {p['deleted']}" for uid, p in ranked[:4] if p["deleted"]
+        )
+        lines.append(
+            f"🗑 Удалено: {del_total} ({_share(del_total, total)}%)"
+            + (f" · {del_by}" if del_by else "")
+        )
+    if words:
+        top_w = sorted(words.items(), key=lambda kv: -kv[1])[:5]
+        lines.append("🔥 Слова: " + ", ".join(
+            f"{html.escape(w)} ({n})" for w, n in top_w
+        ))
+    if emojis:
+        top_e = sorted(emojis.items(), key=lambda kv: -kv[1])[:5]
+        lines.append("😊 Эмодзи: " + " ".join(f"{html.escape(e)} ({n})" for e, n in top_e))
+    if total < 30:
+        lines.append(
+            f"\n⚠️ Мало данных ({total} сообщ.) — проценты и вовлечённость ориентировочны."
+        )
+
+    return "\n".join(lines)
+
+
+def _prepare_ai_transcript(messages: list[dict], owner_id: int | None,
+                           cap: int = 600) -> list[str]:
+    """Компактная выборка переписки для ИИ: сигнальные + равномерные по времени."""
+    def _sig(m: dict) -> int:
+        t = m.get("text") or ""
+        return _green_score(t) + _red_score(t) + (1 if len(t) >= 150 else 0)
+
+    chosen = list(messages)
+    if len(messages) > cap:
+        step = max(1, len(messages) // cap)
+        chosen = messages[::step][:cap]
+        taken = {id(m) for m in chosen}
+        for m in sorted(messages, key=lambda x: -_sig(x)):
+            if len(chosen) >= cap:
+                break
+            if id(m) not in taken and _sig(m) > 0:
+                chosen.append(m)
+                taken.add(id(m))
+        chosen.sort(key=lambda m: m.get("created_at") or "")
+
+    lines = []
+    for m in chosen:
+        ts = (m.get("created_at") or "").strip()
+        when = f"{ts[8:10]}.{ts[5:7]} {ts[11:16]}" if len(ts) >= 16 else "—"
+        try:
+            uid = int(m.get("sender_id") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        nm = (m.get("sender_name") or "").strip()
+        if owner_id and uid == owner_id:
+            name = "Ты"
+        elif not nm or nm.isdigit():
+            name = "Собеседник"
+        else:
+            name = nm
+        text = " ".join((m.get("text") or "").split())[:90]
+        try:
+            is_del = int(m.get("deleted") or 0)
+        except (TypeError, ValueError):
+            is_del = 0
+        lines.append(f"[{when}] {name}: {text}" + (" (удалено)" if is_del else ""))
+    return lines
+
+
+async def _history_ai(sender, messages: list[dict], owner_id: int | None,
+                      source: str, limit: int = 0):
+    """Разбор переписки нейросетью (строго по-русски): флаги + итог + совет."""
+    transcript = _prepare_ai_transcript(messages, owner_id)
+    authors: dict[str, int] = {}
+    for m in messages:
+        try:
+            uid = int(m.get("sender_id") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        nm = "Ты" if owner_id and uid == owner_id else (m.get("sender_name") or "")
+        nm = (nm or "").strip()
+        if not nm or nm.isdigit():
+            nm = "Собеседник"
+        authors[nm] = authors.get(nm, 0) + 1
+    top = sorted(authors.items(), key=lambda kv: -kv[1])[:4]
+    authors_line = ", ".join(f"{n} — {c}" for n, c in top)
+    deleted_n = 0
+    for m in messages:
+        try:
+            deleted_n += 1 if int(m.get("deleted") or 0) else 0
+        except (TypeError, ValueError):
+            pass
+
+    prompt = (
+        "Ты — внимательный русскоязычный аналитик переписки. "
+        "ОТВЕЧАЙ ТОЛЬКО НА РУССКОМ ЯЗЫКЕ (английский запрещён, кроме имён и цитат).\n"
+        f"Ниже реальные сообщения из чата в формате [дата время] Автор: текст. "
+        f"Всего в выборке {len(transcript)} сообщений. Участники: {authors_line}.\n\n"
+        "Сделай разбор по плану:\n"
+        "1) 🟢 Зелёные флаги — до 6 тёплых, заботливых, поддерживающих моментов.\n"
+        "2) 🔴 Красные флаги — до 6 холодных, безразличных, резких или токсичных.\n"
+        "3) 💡 Итог — 1–2 предложения о том, как выглядит общение.\n"
+        "4) 🧭 Совет — 1 предложение, что можно улучшить.\n\n"
+        "Правила:\n"
+        "• Оценивай ОБОИХ участников; не ограничивайся одним автором.\n"
+        "• Цитируй дословно только текст из списка, в «кавычках».\n"
+        "• У каждой цитаты — [дата/время] и автор как в списке.\n"
+        "• Объяснение — до 12 слов.\n"
+        "• Сообщения с пометкой (удалено) позже были удалены — учитывай осторожно.\n"
+        "• Если моментов меньше — напиши сколько нашёл; ничего не выдумывай.\n\n"
+        "Формат:\n"
+        "🟢 Зелёные флаги:\n• [дата] Автор: «цитата» — объяснение\n"
+        "🔴 Красные флаги:\n• [дата] Автор: «цитата» — объяснение\n"
+        "💡 Итог: …\n🧭 Совет: …\n\n"
+        "Переписка:\n" + "\n".join(transcript)
+    )
+
+    status = await sender.send("🧠 ИИ ищет флаги и готовит разбор…")
+    answer, error = await ai_ask_ru(prompt, prefer_quality=True)
+    if not answer:
+        local = history_flags_report(messages, owner_id)
+        if error and "не по-русски" in error:
+            note = "⚠️ ИИ ответил не по-русски — показываю локальный анализ флагов:"
+        else:
+            note = "⚠️ ИИ недоступен — локальный анализ флагов:"
+        text = (note + "\n\n" + local) if local else f"❌ ИИ недоступен.\n{error}"
+        await sender.edit(status.message_id, text, parse_mode=None)
+        return
+
+    src = "MTProto" if source == "mtproto" else "собрано ботом"
+    head = (f"🚩 Флаги и разбор (ИИ) · {len(transcript)} из {len(messages)} сообщ. · {src}\n"
+            f"👥 {authors_line}")
+    if deleted_n:
+        head += f"\n🗑 Удалённых в выборке: {deleted_n}"
+    tail = ("\n\n⚠️ Сгенерировано нейросетью — может ошибаться. "
+            "Текст переписки отправлен AI-провайдеру.")
+    full = head + "\n\n" + answer + tail
+    first = True
+    for i in range(0, len(full), 3900):
+        chunk = full[i:i + 3900]
+        if first:
+            try:
+                await sender.edit(status.message_id, chunk, parse_mode=None)
+            except Exception:
+                await sender.send(chunk, parse_mode=None)
+            first = False
+        else:
+            await sender.send(chunk, parse_mode=None)
+            await asyncio.sleep(0.2)
+
+
+# Компенсация рассинхрона системных часов для MTProto:
+# если локальное время спешит, сервер отвечает BadMsgNotification[17],
+# и pyrogram возвращает "мусор" вместо ответа RPC.
+_mt_time_offset = 0.0   # локальное − серверное, сек
+_mt_time_synced_at = 0.0
+
+
+def apply_mt_time_offset(offset: float):
+    """Патчит время в MsgId pyrogram: msg_id считаются из (время − offset)."""
+    global _mt_time_offset, _mt_time_synced_at
+    _mt_time_offset = float(offset)
+    _mt_time_synced_at = time.time()
+    try:
+        import pyrogram.session.internals.msg_id as _mid
+
+        class _TimeShim:
+            @staticmethod
+            def time():
+                return time.time() - _mt_time_offset
+
+        _mid.time = _TimeShim()
+    except Exception as e:
+        log.info("MT time patch failed: %s", str(e)[:100])
+
+
+async def sync_mtproto_time(force: bool = False, timeout: float = 8) -> bool:
+    """Сверяет время с сервером (HTTP Date) и патчит MsgId pyrogram.
+
+    Повторно — не чаще раза в 5 минут (force — всегда).
+    Источники перебираются по очереди, пока один не ответит.
+    """
+    global _mt_time_synced_at
+    if not force and _mt_time_synced_at and time.time() - _mt_time_synced_at < 300:
+        return True
+    try:
+        import aiohttp
+        from email.utils import parsedate_to_datetime
+    except Exception as e:
+        log.info("MTProto time sync unavailable: %s", str(e)[:100])
+        return False
+
+    urls = (
+        "https://www.cloudflare.com/",
+        "https://www.google.com/",
+        "https://api.telegram.org/",
+    )
+    for url in urls:
+        try:
+            async with aiohttp.ClientSession() as sess:
+                async with sess.head(
+                    url,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                    allow_redirects=True,
+                ) as r:
+                    date_hdr = r.headers.get("Date")
+            if not date_hdr:
+                continue
+            server_ts = parsedate_to_datetime(date_hdr).timestamp()
+            offset = time.time() - server_ts
+            if abs(offset) > 86400:
+                log.info("MTProto time sync (%s): suspicious offset %.0fs, skip", url, offset)
+                continue
+            apply_mt_time_offset(offset)
+            log.info("MTProto time sync ok (%s): offset %.1fs", url, offset)
+            return True
+        except Exception as e:
+            log.info("MTProto time sync (%s) failed: %s", url, str(e)[:100])
+    log.info("MTProto time sync: all sources failed")
+    return False
+
+
+async def fetch_history_pyrogram(chat_id: int, limit: int,
+                                 user_id: int | None = None,
+                                 info: dict | None = None) -> list[dict] | None:
+    """Реальная история чата через MTProto (Pyrogram).
+
+    Нужны TG_API_ID/TG_API_HASH и авторизованная сессия (sessions/*.session
+    или строка в autosender.db). Возвращает None, если MTProto недоступен.
+    info (необязательно) заполняется сведениями об источнике.
+    """
+    api_id = (os.getenv("TG_API_ID") or os.getenv("TELEGRAM_API_ID") or "").strip()
+    api_hash = (os.getenv("TG_API_HASH") or os.getenv("TELEGRAM_API_HASH") or "").strip()
+    if not api_id or not api_hash:
+        return None
+    await sync_mtproto_time()
+
+    candidates = []
+    if user_id:
+        try:
+            with sqlite3.connect(os.path.join(BASE_DIR, "autosender.db"), timeout=10) as ac:
+                row = ac.execute(
+                    "SELECT session_string FROM user_sessions WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if row and row[0]:
+                    candidates.append(("string", row[0], f"acc_{user_id}"))
+        except Exception:
+            pass
+    sessions_dir = os.path.join(BASE_DIR, "sessions")
+    if os.path.isdir(sessions_dir):
+        files = []
+        for fn in os.listdir(sessions_dir):
+            if fn.endswith(".session"):
+                fp = os.path.join(sessions_dir, fn)
+                try:
+                    files.append((os.path.getmtime(fp), fp, fn))
+                except OSError:
+                    files.append((0, fp, fn))
+        for _, fp, fn in sorted(files, key=lambda t: -t[0]):
+            candidates.append(("file", fp[:-8], fn))
+    if not candidates:
+        return None
+
+    try:
+        from pyrogram import Client
+    except ImportError:
+        return None
+
+    for kind, value, name in candidates:
+        app = None
+        try:
+            if kind == "string":
+                app = Client(name, api_id=int(api_id), api_hash=api_hash,
+                             session_string=value, in_memory=True)
+            else:
+                app = Client(value, api_id=int(api_id), api_hash=api_hash)
+            await asyncio.wait_for(app.connect(), timeout=20)
+            try:
+                stored_uid = await app.storage.user_id()
+            except Exception:
+                stored_uid = None
+            if not stored_uid:
+                log.info("Pyrogram сессия %s не авторизована — нужен mtproto_login.py", name)
+                try:
+                    await app.disconnect()
+                except Exception:
+                    pass
+                continue
+            out: list[dict] = []
+            try:
+                async for m in app.get_chat_history(chat_id=chat_id, limit=limit):
+                    text = m.text or m.caption
+                    if not text:
+                        continue
+                    if text.strip().startswith(_HISTORY_SKIP_PREFIXES):
+                        continue
+                    sender = m.from_user
+                    # Сообщения ботов (в т.ч. самого бота через Business) — не участники
+                    if sender is None or getattr(sender, "is_bot", False):
+                        continue
+                    if getattr(m, "via_bot", None) is not None:
+                        continue
+                    uid = sender.id
+                    name_s = sender.first_name or sender.username or str(uid)
+                    try:
+                        ts = m.date.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        ts = m.date.strftime("%Y-%m-%d %H:%M:%S")
+                    out.append({
+                        "sender_id": uid, "sender_name": name_s,
+                        "text": text[:1000], "created_at": ts,
+                        "message_id": m.id,
+                    })
+            finally:
+                try:
+                    await app.disconnect()
+                except Exception:
+                    pass
+            out.reverse()
+            out.sort(key=lambda d: d["created_at"])
+            if info is not None:
+                info.update({"session": name, "requested": limit,
+                             "received": len(out)})
+            return out
+        except Exception as e:
+            log.info("Pyrogram история (сессия %s) недоступна: %s", name, str(e)[:120])
+            if app is not None:
+                try:
+                    await app.disconnect()
+                except Exception:
+                    pass
+            continue
+    return None
+
+
+MEMES = [
+    "https://media.giphy.com/media/3o7aTskHEUdgCQAXde/giphy.gif",
+    "https://media.giphy.com/media/3o6Zt481isNVuQI1l6/giphy.gif",
+    "https://media.giphy.com/media/3o6ZsV7QfQr3Z1cH8Y/giphy.gif",
+    "https://media.giphy.com/media/3o6MbjYBP8WlFfqVl6/giphy.gif",
+    "https://media.giphy.com/media/3o7TKMt1VVNkHV2PaE/giphy.gif",
+]
+
+TROLLS = [
+    "Ахах, ну ты даёшь 😂",
+    "Ого, как интересно...",
+    "Хмм, спорно 😅",
+    "Не каждый поймёт 😎",
+    "Ты старался, это важно! 🏆",
+    "Бу! Испугался? 😄",
+    "Я тут главный 😎",
+    "Ну да, что-то в этом есть 🤔",
+]
+
+COMPLIMENTS = [
+    "Ты просто космос! 💫", "Ты лучший! 🌟", "Ты бриллиант! 💎",
+    "Ты горишь! 🔥", "Ты радуга! 🌈", "Ты уникален! 🦄",
+    "Ты летишь к успеху! 🚀", "Ты король! 👑", "Ты сильный! 💪", "Ты гений! 🧠",
+]
+
+FORTUNES = [
+    "Тебя ждёт успех! 🔮", "Будет день — будет пища! 🔮", "Любовь уже рядом! 🔮",
+    "Деньги придут неожиданно! 🔮", "Будь осторожен сегодня! 🔮", "Тебя ждёт сюрприз! 🔮",
+    "Всё будет хорошо! 🔮", "Ты скоро встретишь важного человека! 🔮",
+]
+
+NEKOS = ["😺", "🐱", "😸", "😹", "😻", "🙀", "😽", "🐈", "🐈‍⬛", "🐾", "🎀", "🌸", "💕", "✨"]
+
+HELP_TEXT = """🌟 *SAVEMOD BOT* 🌟
+
+👑 *Основные*
+`.help` — список команд
+`.menu` — меню
+`.ping` — задержка
+`.time` — текущее время
+`.id` — ID пользователя
+`.profile` — профиль
+`.info` — краткая инфо
+`.stats` — статистика
+`.funstats` — игровая статистика
+`.check` — инфо о файле (ответ на файл)
+`.sw` — сменить раскладку (ответ на сообщение)
+
+🧠 *AI*
+`.gpt <вопрос>` — спросить ИИ
+`.ai` — какие AI-провайдеры доступны
+
+🎨 *Форматирование* (ответ на сообщение)
+`.bold` `.italic` `.monospace` `.underline` `.leet`
+`.upper` `.lower` `.reverse` `.mirror` `.slutter` `.zalgo`
+`.uwu` — текст в стиле кавай
+`.len` — длина текста
+
+🌸 *Кавай-режим*
+`.kawaii` — вкл/выкл: твои сообщения автоматически переписываются в милый стиль
+`.kawaii on` `.kawaii off`
+`.kawaii` (ответ на сообщение) — переписать это сообщение прямо сейчас
+`.kawaii <текст>` — переписать свой текст
+
+🎮 *Игры*
+`.flip` `.dice` `.ttt` `.guess` `.rps` `.roulette` `.slot`
+`.dart` `.basket` `.football` `.bowling` `.fortune` `.love`
+`.math` — быстрый счёт (5 вопросов)
+`.wordle` — игра в слова (5 букв)
+`.hangman` — виселица
+`.memory` — найди пары (память)
+`.battle` — битва с ботом
+`.random <от> <до>` — случайное число
+`.roll <кол-во>` — бросить кости
+
+🎭 *Развлечения*
+`.choose` `.spam` `.typing` `.trol` `.compliment` `.nk`
+`.gifts` `.short` `.reply` `.meme`
+`.joke` — шутка
+`.quote` — цитата
+`.8ball <вопрос>` — магический шар
+`.rate <текст>` — оценка 0-10
+`.ship <имя1> <имя2>` — совместимость
+`.horoscope <знак>` — гороскоп
+`.hug` `.slap` `.pat` `.wink` `.dance` `.cry` `.kiss` `.smile` `.laugh` `.facepalm` `.clap` `.poke`
+
+⚡ *Утилиты*
+`.calc` — калькулятор
+`.note` — заметки
+`.remind` — напоминания
+`.weather <город>` — погода
+`.translate` (ответ на сообщение) — перевод
+`.wiki <запрос>` — Википедия
+`.ip <IP>` — инфо по IP
+`.urban <слово>` — город сленга
+`.currency <сумма> <валюта>` — курс валют
+`.qr <текст>` — QR-код
+`.timer <секунды>` — таймер
+`.afk [текст]` — автоответ
+`.antimute` — антимут в этом чате
+
+🤖 *Автоответчик*
+`.auto` — настройки автоответчика
+`.auto on [текст]` `.auto off`
+`.auto set <текст>` — задать ответ
+`.auto keyword <слово>` — отвечать только на слово
+
+⚡ *Мгновенный автоответ в ЛС*
+`.instant on [текст]` — отвечать сразу на каждое входящее
+`.instant set <текст>` — свой текст (`{name}` — имя собеседника)
+`.instant off` — выключить
+
+📊 *История чата*
+`.history [50-30000]` — подробная статистика: активность, скорость,
+  вовлечённость, графики по часам/дням/неделе, слова, эмодзи,
+  удалённые сообщения + 🚩 локальные green/red flags
+`.history ai …` — то же + разбор нейросетью (флаги с цитатами,
+  итог и совет; только на русском)
+`.mtproto <api_id> <api_hash>` — ключи с my.telegram.org,
+  чтобы читать СТАРУЮ переписку (до 5000 сообщений)
+`.login <номер>` → `.code <код>` — вход в аккаунт MTProto
+  (код придёт в Telegram)
+
+🗑 *Удалённые сообщения*
+`.deleted` — последние удалённые сообщения
+`.deleted clear` — очистить
+
+🛡 *Защита*
+`.mute` `.unmute` — мут/размут (ответом; в ЛС — без ответа)
+
+📸 *Медиа* (ответ на медиа)
+`.lq` — шакалить фото
+`.ench` — улучшить фото
+
+💡 Команды работают и в личке с ботом, и в любом чате через Telegram Business."""
+
+INSTRUCTION_TEXT = """📖 *Инструкция*
+
+*Как подключить (Telegram Business):*
+1. Открой Настройки → Telegram Business → Чат-боты
+2. Добавь бота и включи права
+3. Включи "Отвечать в личных чатах" (и "Читать все сообщения" для групп)
+4. Готово — пиши `.help` в любом чате
+
+*Как пользоваться в личке с ботом:*
+Просто напиши `.help` или `/help` — команды работают и там.
+🗑 *Удалённые:* `.deleted` — сохранённые удалённые сообщения (`.deleted all`, `.deleted clear`)
+🕵️ *OSINT:* `.dox` — поиск по открытым источникам (username, email, телефон, TG)
+
+*Основные команды:*
+`.help` — список
+`.menu` — кнопочное меню
+`.gpt <вопрос>` — AI-ассистент"""
+
+FUNCTIONS_TEXT = """🧰 *Функционал*
+
+👤 *Профиль:* `.profile` `.info` `.id` `.stats` `.funstats` `.time`
+🛡 *Защита:* `.mute` `.unmute` `.afk` `.antimute`
+⚡ *Утилиты:* `.ping` `.calc` `.note` `.remind` `.weather` `.translate` `.wiki` `.ip` `.urban` `.currency` `.qr` `.timer`
+📅 *Расписание:* `.schedule` — своё расписание, утренняя/вечерняя рассылка, каникулы, изменения
+🎨 *Форматирование:* `.bold` `.italic` `.monospace` `.underline` `.leet` `.upper` `.lower` `.reverse` `.mirror` `.slutter` `.zalgo` `.kawaii` `.uwu` `.len`
+🎮 *Игры:* `.flip` `.dice` `.ttt` `.guess` `.rps` `.roulette` `.slot` `.dart` `.basket` `.football` `.bowling` `.fortune` `.love` `.math` `.wordle` `.hangman` `.memory` `.battle` `.random` `.roll`
+🎭 *Развлечения:* `.choose` `.spam` `.typing` `.trol` `.compliment` `.nk` `.gifts` `.short` `.reply` `.meme` `.joke` `.quote` `.8ball` `.rate` `.ship` `.horoscope` `.hug` `.slap` `.pat` `.wink` `.dance` `.cry` `.kiss` `.smile` `.laugh` `.facepalm` `.clap` `.poke`
+📸 *Медиа:* `.lq` `.ench`
+🤖 *Автоответчик:* `.auto` `.instant`
+📊 *История:* `.history`
+🗑 *Удалённые:* `.deleted`
+🧠 *AI:* `.gpt`
+🕵️ *OSINT:* `.dox [@ник] [+номер]` — открытые профили с подтверждением,
+   только по открытым данным, без баз утечек/номерных баз
+
+Всего команд: 90+"""
+
+
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📖 Инструкция", callback_data="menu_instruction"),
+                InlineKeyboardButton(text="🧰 Функционал", callback_data="menu_functions"),
+            ],
+            [
+                InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu_settings"),
+                InlineKeyboardButton(text="🆘 Поддержка", callback_data="menu_support"),
+            ],
+        ]
+    )
+
+
+def settings_keyboard(kawaii: bool, antimute: bool) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🌸 Кавай: {'вкл' if kawaii else 'выкл'}",
+                    callback_data="set_kawaii",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🛡 Антимут: {'вкл' if antimute else 'выкл'}",
+                    callback_data="set_antimute",
+                )
+            ],
+            [InlineKeyboardButton(text="🔄 Обновить", callback_data="menu_settings")],
+        ]
+    )
+
+
+# ============================================================
+# BUSINESS CONNECTION
+# ============================================================
+
+async def sync_business_connections():
+    """Валидирует сохранённые подключения через getBusinessConnection.
+    Метода getMyConnections в Bot API нет, поэтому проверяем каждое
+    сохранённое connection_id и убираем отключённые."""
+    with db() as c:
+        rows = c.execute(
+            "SELECT user_id, connection_id FROM business_connections WHERE is_enabled = 1"
+        ).fetchall()
+    if not rows:
+        log.info("Синхронизация: сохранённых подключений нет")
+        return 0
+
+    alive = 0
+    for row in rows:
+        conn_id = row["connection_id"]
+        try:
+            from aiogram.methods import GetBusinessConnection
+            res = await bot(GetBusinessConnection(business_connection_id=conn_id))
+            if res and getattr(res, "is_enabled", True):
+                alive += 1
+            else:
+                remove_connection(row["user_id"])
+                log.info("Sync: подключение отключено user=%s", row["user_id"])
+        except Exception as e:
+            # Подключение удалено или недоступно — помечаем отключённым
+            desc = str(e)
+            if "connection is deactivated" in desc.lower() or "not found" in desc.lower():
+                remove_connection(row["user_id"])
+                log.info("Sync: подключение снято user=%s (%s)", row["user_id"], desc[:80])
+            else:
+                alive += 1
+                log.warning("Sync: не удалось проверить conn=%s: %s", conn_id, desc[:80])
+        await asyncio.sleep(0.3)
+
+    log.info("Синхронизация: активных подключений %d из %d", alive, len(rows))
+    return alive
+
+
+async def resolve_owner(conn_id: str) -> int | None:
+    """Владелец подключения. Если connection_id неизвестен — запрашиваем
+    getBusinessConnection и регистрируем владельца (подключение могло
+    произойти, пока бот был выключен)."""
+    if not conn_id:
+        return None
+    owner = get_owner_by_connection(conn_id)
+    if owner:
+        return owner
+    try:
+        from aiogram.methods import GetBusinessConnection
+        res = await bot(GetBusinessConnection(business_connection_id=conn_id))
+        if res and getattr(res, "user", None) and getattr(res, "is_enabled", True):
+            save_connection(res.user.id, conn_id)
+            log.info("Auto-registered business owner user=%s conn=%s", res.user.id, conn_id)
+            return res.user.id
+    except Exception as e:
+        log.warning("getBusinessConnection(%s): %s", conn_id, e)
+    return None
+
+
+@dp.business_connection()
+async def on_business_connection(connection: BusinessConnection):
+    if connection.is_enabled:
+        save_connection(connection.user.id, connection.id)
+        log.info("Business подключён: user=%s conn=%s", connection.user.id, connection.id)
+        try:
+            await bot.send_message(
+                connection.user.id,
+                (
+                    "🔥 *SaveModBot подключён!*\n\n"
+                    "🚀 Команды работают в любом чате\n"
+                    "👑 Отвечаю от твоего имени\n"
+                    "✨ Напиши `.help` для списка команд\n\n"
+                    f"{time_status()}, {connection.user.first_name}!"
+                ),
+                business_connection_id=connection.id,
+                parse_mode="Markdown",
+            )
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить приветствие: %s", e)
+    else:
+        remove_connection(connection.user.id)
+        log.info("Business отключён: user=%s", connection.user.id)
+
+
+# ============================================================
+# BUSINESS MESSAGES
+# ============================================================
+
+@dp.business_message()
+async def on_business_message(message: Message):
+    from_user = message.from_user
+    if not from_user or from_user.is_bot:
+        return
+
+    conn_id = getattr(message, "business_connection_id", None)
+    owner_id = await resolve_owner(conn_id)
+    chat_id = message.chat.id
+    text = message.text or ""
+    sender = Sender(chat_id, conn_id)
+
+    is_owner = owner_id is not None and from_user.id == owner_id
+
+    # Избранное владельца (переписка с самим собой) — пропускаем.
+    # ВАЖНО: проверяем ТОЛЬКО для владельца: в ЛС chat.id всегда равен
+    # id собеседника, и без is_owner сюда же попадали ВСЕ входящие
+    # сообщения собеседника — из-за чего .auto/.instant/.history
+    # не работали в личных чатах.
+    if is_owner and from_user.id == chat_id:
+        return
+
+    # --- Команды обрабатываем ТОЛЬКО от владельца Business-аккаунта ---
+    if is_owner and text.startswith("."):
+        update_stats(owner_id)
+        await process_command(message, owner_id, sender)
+        return
+
+    # --- История чата: пишем ДО всех return-веток (мут, кавай, AFK),
+    # чтобы любое сообщение попадало в .history ---
+    if text and not text.startswith("."):
+        save_history_message(
+            chat_id, owner_id, from_user.id,
+            from_user.first_name or from_user.username or str(from_user.id),
+            text, message.message_id,
+        )
+
+    # --- Сообщения от других людей (режим "читать все сообщения") ---
+
+    # Мут: удаляем сообщения замученных
+    if is_muted(from_user.id, chat_id):
+        await sender.delete(message.message_id)
+        return
+
+    if not text or text.startswith("."):
+        return
+
+    # Кавай-режим владельца: переписываем его сообщения
+    if is_owner and get_user_settings(owner_id)["kawaii"]:
+        uwu = format_text(text, "kawaii")
+        deleted = False
+        try:
+            deleted = bool(await sender.delete(message.message_id))
+        except TelegramAPIError:
+            deleted = False
+        try:
+            if deleted:
+                # Удалили оригинал — отправляем кавай-версию от имени
+                # аккаунта, как будто так и было написано
+                await sender.send(uwu, parse_mode=None)
+            else:
+                # Нет прав на удаление — отправляем исправленную версию
+                # ответом, чтобы оригинал остался, а правка была видна
+                await sender.send(
+                    uwu, parse_mode=None, reply_to_message_id=message.message_id
+                )
+            return
+        except TelegramAPIError as e:
+            log.warning("kawaii rewrite failed: %s", e)
+
+    # AFK владельца: сообщаем собеседнику
+    afk_data = get_afk(owner_id) if owner_id else None
+    if afk_data:
+        afk_msg, set_at = afk_data
+        mins = 0
+        try:
+            mins = int((datetime.now() - datetime.fromisoformat(set_at)).total_seconds() // 60)
+        except Exception:
+            pass
+        await sender.send(f"🔇 *В AFK* ({mins} мин назад)\n📝 {afk_msg}")
+        return
+
+    # Антимут: дублируем сообщение
+    if get_antimute(chat_id):
+        await sender.send(text, parse_mode=None)
+        await asyncio.sleep(0.15)
+        await sender.send(text, parse_mode=None)
+
+    # Кэш сообщений для восстановления удалённых + история чата
+    if text:
+        message_cache[(chat_id, message.message_id)] = {
+            "chat_id": chat_id,
+            "user_id": from_user.id,
+            "user_name": from_user.first_name or from_user.username or str(from_user.id),
+            "text": text,
+        }
+        # Ограничиваем размер кэша
+        if len(message_cache) > 5000:
+            for k in list(message_cache.keys())[:2000]:
+                message_cache.pop(k, None)
+
+    # Автоответчик: отвечаем на сообщения других людей
+    if not is_owner and text and not text.startswith("."):
+        replied = False
+        auto = get_autoresponder(chat_id)
+        if auto and auto["is_active"]:
+            pattern = (auto["pattern"] or "").lower()
+            if not pattern or pattern in text.lower():
+                # Пустой текст = дефолтный ответ (.auto on без текста не молчит)
+                resp = auto["response"] or DEFAULT_INSTANT_REPLY
+                resp = resp.replace("{name}", from_user.first_name or "")
+                await sender.send(resp, parse_mode=None)
+                replied = True
+        # Мгновенный автоответ (.instant): глобальный режим владельца для ЛС —
+        # отвечаем сразу на каждое входящее, даже если владелец молчит
+        if not replied and owner_id and message.chat.type == "private":
+            inst = get_instant_reply(owner_id)
+            if inst and inst["is_active"]:
+                resp = inst["response"] or DEFAULT_INSTANT_REPLY
+                resp = resp.replace("{name}", from_user.first_name or "")
+                await sender.send(resp, parse_mode=None)
+
+
+# ============================================================
+# DELETED MESSAGES — сохраняем удалённые сообщения в бизнес-чатах
+# ============================================================
+
+@dp.deleted_business_messages()
+async def on_deleted_business_messages(deleted: BusinessMessagesDeleted):
+    """Сохраняем удалённые сообщения: текст берём из истории (переживает
+    перезапуски), кэш — запасной вариант. Строку в истории помечаем deleted=1."""
+    chat_id = deleted.chat.id if deleted.chat else None
+    ids = list(deleted.message_ids or [])
+    log.info("deleted_business_messages: chat=%s ids=%s", chat_id, ids[:10])
+    if chat_id is None:
+        return
+    for msg_id in ids:
+        cached = message_cache.pop((chat_id, msg_id), None)
+        row = get_history_row(chat_id, msg_id)
+        text = (row.get("text") if row else "") or (cached or {}).get("text") or ""
+        if not text:
+            continue
+        uid = int(row.get("sender_id") or 0) if row else int((cached or {}).get("user_id") or 0)
+        name = ((row.get("sender_name") if row else "")
+                or (cached or {}).get("user_name") or str(uid))
+        save_deleted_message(chat_id, uid, name, text, msg_id)
+        mark_history_deleted(chat_id, msg_id)
+        # Уведомление владельцу в ЛС при удалении в личном чате
+        try:
+            conn = await bot.get_business_connection(deleted.business_connection_id)
+            owner_id = conn.user.id
+        except Exception:
+            owner_id = None
+        if owner_id and (chat_id and chat_id > 0):
+            try:
+                await bot.send_message(
+                    owner_id,
+                    f"🗑 <b>Удалено сообщение</b>\n"
+                    f"💬 Чат: <code>{chat_id}</code>\n"
+                    f"👤 От: {name}\n"
+                    f"⏱ {datetime.now().strftime('%d.%m %H:%M')}\n\n"
+                    f"<blockquote>{text[:1000]}</blockquote>",
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                log.warning("notify owner failed: %s", e)
+
+
+# ============================================================
+# PRIVATE CHAT (обычный чат с ботом)
+# ============================================================
+
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    user = message.from_user
+    conn = get_connection(user.id)
+    status = "✅ подключён" if conn else "❌ не подключён"
+    hint = (
+        "💡 Бот подхватит подключение автоматически при первом сообщении "
+        "в бизнес-чате — просто напиши `.help` там."
+        if not conn
+        else "🚀 Команды работают в любом чате."
+    )
+    text = (
+        "🏠 *Главное меню*\n\n"
+        f"Привет, {user.first_name}!\n"
+        f"Статус Business-бота: {status}\n\n"
+        "SaveModBot — командный помощник для Telegram.\n"
+        "Команды работают и здесь, и в любом чате через Telegram Business.\n\n"
+        f"{hint}\n\n"
+        "✨ Напиши `.help` для списка команд"
+    )
+    await message.answer(text, parse_mode="Markdown", reply_markup=main_menu_keyboard())
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message):
+    await message.answer(HELP_TEXT, parse_mode="Markdown")
+
+
+@dp.message(F.text.startswith("."))
+async def private_dot_command(message: Message):
+    """Точечные команды в личке с ботом."""
+    if message.chat.type != "private":
+        return
+    update_stats(message.from_user.id)
+    # Кэш для восстановления удалённых
+    if message.text:
+        message_cache[message.message_id] = {
+            "chat_id": message.chat.id,
+            "user_id": message.from_user.id,
+            "user_name": message.from_user.first_name or message.from_user.username or str(message.from_user.id),
+            "text": message.text,
+        }
+    await process_command(message, message.from_user.id, Sender(message.chat.id))
+
+
+@dp.message(F.text)
+async def private_kawaii_rewrite(message: Message):
+    """Личка с ботом: если включён режим кавай — переписываем обычные
+    сообщения пользователя в милый стиль (как будто пишет вирт-персона).
+    Команды сюда не попадают — их обрабатывает private_dot_command выше."""
+    if message.chat.type != "private":
+        return
+    if not message.text or message.text.startswith("."):
+        return
+    from_user = message.from_user
+    if not from_user or from_user.is_bot:
+        return
+    if not get_user_settings(from_user.id)["kawaii"]:
+        return
+    uwu = format_text(message.text, "kawaii")
+    # В личке бот не может удалить сообщение пользователя —
+    # отправляем исправленную версию как ответ
+    try:
+        await Sender(message.chat.id).send(uwu, parse_mode=None)
+    except TelegramAPIError as e:
+        log.warning("kawaii DM rewrite failed: %s", e)
+
+
+# ============================================================
+# COMMAND PROCESSOR
+# ============================================================
+
+async def process_command(message: Message, user_id: int, sender: Sender):
+    raw = message.text or ""
+    if not raw.startswith("."):
+        return
+    parts = raw[1:].split()
+    if not parts:
+        return
+    cmd = parts[0].lower()
+    args = parts[1:]
+
+    async def need_reply_text() -> str | None:
+        t = get_reply_text(message)
+        if not t:
+            await sender.send("❌ Ответь на сообщение с текстом")
+            return None
+        return t
+
+    # ---------- HELP / MENU ----------
+    if cmd in ("help", "h"):
+        await sender.send(HELP_TEXT)
+        return
+
+    if cmd == "menu":
+        await sender.send("🏠 *Главное меню*", reply_markup=main_menu_keyboard())
+        return
+
+    if cmd in ("instruction", "help_instruction"):
+        await sender.send(INSTRUCTION_TEXT)
+        return
+
+    if cmd == "functions":
+        await sender.send(FUNCTIONS_TEXT)
+        return
+
+    # ---------- PING ----------
+    if cmd == "ping":
+        start = datetime.now()
+        msg = await sender.send("🏓 Понг!")
+        delay = (datetime.now() - start).total_seconds() * 1000
+        try:
+            await sender.edit(msg.message_id, f"⏱ Задержка: *{delay:.0f} мс*")
+        except TelegramAPIError:
+            pass
+        return
+
+    # ---------- TIME ----------
+    if cmd == "time":
+        await sender.send(f"🕐 {datetime.now().strftime('%H:%M:%S')}")
+        return
+
+    # ---------- ID ----------
+    if cmd == "id":
+        target = get_target(message)
+        await sender.send(f"🆔 ID: `{target.id}`")
+        return
+
+    # ---------- PROFILE / INFO ----------
+    if cmd in ("profile", "info"):
+        target = get_target(message)
+        cmds, last = get_stats(target.id)
+        await sender.send(
+            header("👤 ПРОФИЛЬ", "👤")
+            + f"🆔 ID: `{target.id}`\n"
+            + f"👤 Имя: {target.first_name}\n"
+            + f"🔹 Фамилия: {target.last_name or '—'}\n"
+            + f"🌐 Username: @{target.username or '—'}\n"
+            + f"📊 Команд: *{cmds}*\n"
+            + f"📅 Активность: *{last[:16] if last else 'никогда'}*"
+            + footer()
+        )
+        return
+
+    # ---------- STATS ----------
+    if cmd == "stats":
+        cmds, last = get_stats(user_id)
+        level = min(cmds // 10 + 1, 50)
+        await sender.send(
+            header("📊 МОЯ СТАТИСТИКА", "📊")
+            + f"🚀 Команд: *{cmds}*\n"
+            + f"📊 Уровень: *{level}*\n"
+            + f"📅 Активность: *{last[:16] if last else 'никогда'}*"
+            + footer()
+        )
+        return
+
+    # ---------- GPT ----------
+    if cmd in ("gpt", "ai", "ask"):
+        # .ai без аргументов — статус AI-провайдеров
+        if cmd == "ai" and not args:
+            procs = []
+            for p in OPENAI_COMPAT_PROVIDERS:
+                has_key = bool(os.getenv(p["env_key"], "").strip())
+                procs.append(
+                    f"  {'✅' if has_key else '⚪'} {p['name']}"
+                    + (f" ({p['model']})" if has_key else " — ключ не задан")
+                )
+            procs.append("  ✅ Pollinations.ai — бесплатно, без ключа (1 ответ/30 сек)")
+            procs.append(
+                f"  {'✅' if GEMINI_API_KEY else '⚪'} Google Gemini"
+                + (" (может быть заблокирован в регионе)" if GEMINI_API_KEY else " — ключ не задан")
+            )
+            await sender.send(
+                header("🧠 AI-ПРОВАЙДЕРЫ", "🧠")
+                + "\n".join(procs)
+                + "\n\n⚙️ Задать ключ: `GROQ_API_KEY` / `OPENROUTER_API_KEY` в .env"
+                + "\n💡 `.gpt <вопрос>` — спросить ИИ"
+                + footer()
+            )
+            return
+        if not args:
+            await sender.send("⚠️ `.gpt <вопрос>`\n💡 `.ai` — статус AI-провайдеров")
+            return
+        query = " ".join(args)
+        status_msg = await sender.send("🧠 *Думаю...*")
+        answer, error = await ai_ask(query)
+        if answer:
+            await sender.edit(status_msg.message_id, f"🧠 *Ответ:*\n\n{answer}")
+        else:
+            try:
+                await sender.edit(status_msg.message_id, f"❌ ИИ недоступен.\n_{error}_")
+            except TelegramAPIError:
+                await sender.send(f"❌ ИИ недоступен.\n_{error}_")
+        return
+
+    # ---------- DOX ----------
+    if cmd == "dox":
+        raw = " ".join(args).strip()
+        phone_mode = bool(_DOX_PHONE_RE.fullmatch(raw)) and len(re.sub(r"\D", "", raw)) >= 10
+        if phone_mode:
+            st = await sender.send("📱 Разбираю номер…")
+            lines = [header("📋 ПРОВЕРКА НОМЕРА", "📱")] + _dox_phone_report(raw)
+            # поиск номера в открытых источниках
+            try:
+                status, body = await _dox_fetch(
+                    f"https://html.duckduckgo.com/html/?q=%22{digits}%22", timeout=10
+                )
+                if status == 200:
+                    import re as _re
+                    urls = _re.findall(r'href="(https?://[^"]+)"', body)
+                    # фильтруем duckduckgo redirect
+                    cleaned = []
+                    for u in urls:
+                        if "duckduckgo.com" in u:
+                            continue
+                        cleaned.append(u)
+                    if cleaned:
+                        lines.append("")
+                        lines.append("🔎 Открытые упоминания:")
+                        for u in cleaned[:8]:
+                            lines.append(f"• {u}")
+            except Exception:
+                pass
+            await sender.edit(st.message_id, "\n".join(lines), parse_mode=None)
+            return
+
+        target = get_target(message) if not raw else None
+        username = raw.lstrip("@") if raw else (getattr(target, "username", None) or "")
+        if raw and not re.fullmatch(r"[A-Za-z0-9_.]{3,64}", username):
+            await sender.send(
+                "⚠️ Использование: `.dox` ответом · `.dox @ник` · `.dox +79991234567`"
+            )
+            return
+        if not username and target is None:
+            await sender.send("⚠️ Не нашёл цель: ответь на сообщение или укажи `.dox @ник`.")
+            return
+
+        st = await sender.send("🕵️ Собираю и проверяю открытые данные…")
+
+        if target is not None:
+            name = " ".join(
+                str(x) for x in [getattr(target, "first_name", ""),
+                                 getattr(target, "last_name", "")] if x
+            )
+        else:
+            name = " ".join(await _dox_tg_names(username))
+
+        lines = [header("📋 DOX-ОТЧЁТ (только открытые данные)", "🕵️")]
+        if target is not None:
+            lines += [
+                f"👤 Имя: {getattr(target, 'first_name', '—')}",
+                f"└ Фамилия: {getattr(target, 'last_name', '') or '—'}",
+                f"└ Username: {('@' + username) if username else '—'}",
+                f"└ ID: {getattr(target, 'id', '—')}",
+            ]
+        else:
+            lines += [f"🔎 Ник: {username}", f"└ Имя на t.me: {name or '—'}"]
+        lines.append("")
+
+        if username:
+            handles = {username}
+            if target is not None and getattr(target, "username", None):
+                handles.add(target.username)
+            confirmed, checked, candidates, cli_note = await _dox_collect(
+                username, _dox_names(name), handles
+            )
+            if confirmed:
+                lines.append("🔗 ПОДТВЕРЖДЁННЫЕ ПРОФИЛИ (100%):")
+                for site, url, proofs in confirmed:
+                    lines.append(f"✅ {site} — {url}")
+                    if proofs:
+                        lines.append("   └ " + " · ".join(proofs))
+            else:
+                lines.append("🔗 Подтверждённых профилей не найдено.")
+                lines.append(
+                    "   Профиль считается подтверждённым, только если на странице "
+                    "совпадает имя и есть перекрёстная ссылка на другой аккаунт/Telegram цели."
+                )
+            lines.append("")
+            lines.append(
+                f"🧪 Проверено сайтов: {checked} · кандидатов: {candidates} · "
+                f"скрыто неподтверждённых: {max(0, candidates - len(confirmed))}"
+            )
+            lines.append(cli_note)
+            # --- Sherlock / Maigret: поиск username по сайтам ---
+            try:
+                import asyncio as _aio
+                sherlock_proc = await _aio.create_subprocess_exec(
+                    "sherlock", username, "--print-found", "--timeout", "60",
+                    stdout=_aio.subprocess.PIPE, stderr=_aio.subprocess.DEVNULL,
+                )
+                out, _ = await _aio.wait_for(sherlock_proc.communicate(), timeout=300)
+                sherlock_text = out.decode("utf-8", errors="replace")
+                sherlock_links = [l.strip() for l in sherlock_text.splitlines() if "http" in l]
+                if sherlock_links:
+                    lines.append("")
+                    lines.append("🕵️ *Sherlock* (найденные профили):")
+                    for l in sherlock_links[:30]:
+                        lines.append(f"• {l}")
+            except Exception as e:
+                lines.append(f"⚠️ Sherlock недоступен: {e}")
+            try:
+                maigret_proc = await _aio.create_subprocess_exec(
+                    "maigret", username, "--no-color", "--timeout", "60",
+                    stdout=_aio.subprocess.PIPE, stderr=_aio.subprocess.DEVNULL,
+                )
+                out, _ = await _aio.wait_for(maigret_proc.communicate(), timeout=300)
+                maigret_text = out.decode("utf-8", errors="replace")
+                maigret_links = [l.strip() for l in maigret_text.splitlines() if "http" in l]
+                if maigret_links:
+                    lines.append("")
+                    lines.append("🕵️ *Maigret* (найденные профили):")
+                    for l in maigret_links[:30]:
+                        lines.append(f"• {l}")
+            except Exception as e:
+                lines.append(f"⚠️ Maigret недоступен: {e}")
+            lines.append("")
+        else:
+            lines.append("🔎 У цели нет username — поиск по нику невозможен.")
+
+        lines.append("")
+        lines.append("🔒 Без баз утечек и номерных баз: только публичные страницы и API.")
+        lines.append(f"⏱ {datetime.now().strftime('%H:%M:%S')}")
+
+        text = "\n".join(lines)
+        for i in range(0, len(text), 3900):
+            chunk = text[i:i + 3900]
+            if i == 0:
+                await sender.edit(st.message_id, chunk, parse_mode=None)
+            else:
+                await sender.send(chunk, parse_mode=None)
+                await asyncio.sleep(0.2)
+        return
+
+    # ---------- CALC ----------
+    if cmd in ("calc", "calculator"):
+        if not args:
+            await sender.send("⚠️ `.calc <выражение>`")
+            return
+        expr = " ".join(args)
+        try:
+            result = safe_eval(expr)
+            await sender.send(header("🧮 КАЛЬКУЛЯТОР", "🧮") + f"📝 `{expr}` = *{result}*" + footer())
+        except Exception:
+            await sender.send("❌ Ошибка в выражении. Допустимы: + - * / // % **")
+        return
+
+    # ---------- NOTE ----------
+    if cmd == "note":
+        if not args:
+            notes = get_notes(user_id)
+            if not notes:
+                await sender.send("ℹ️ Нет заметок. `.note <текст>`")
+                return
+            text = header("📝 ЗАМЕТКИ", "📝")
+            for n in notes:
+                text += f"*{n['note_id']}.* {n['note_text'][:50]} ({n['created_at'][:16]})\n"
+            text += "\n🗑 `.note del <id>`"
+            text += footer()
+            await sender.send(text)
+            return
+        if args[0] == "del" and len(args) > 1:
+            try:
+                delete_note(user_id, int(args[1]))
+                await sender.send("✅ Удалено")
+            except Exception:
+                await sender.send("❌ Ошибка удаления")
+            return
+        nid = save_note(user_id, " ".join(args))
+        await sender.send(f"✅ Заметка #{nid} сохранена")
+        return
+
+    # ---------- REMIND ----------
+    if cmd == "remind":
+        if not args:
+            rems = get_reminders(user_id)
+            if not rems:
+                await sender.send("ℹ️ Нет напоминаний. `.remind <текст> <минуты>`")
+                return
+            text = header("⏰ НАПОМИНАНИЯ", "⏰")
+            for r in rems:
+                text += f"*{r['reminder_id']}.* {r['reminder_text'][:30]} ({r['remind_at'][:16]})\n"
+            text += "\n🗑 `.remind del <id>`"
+            text += footer()
+            await sender.send(text)
+            return
+        if args[0] == "del" and len(args) > 1:
+            try:
+                delete_reminder(user_id, int(args[1]))
+                await sender.send("✅ Удалено")
+            except Exception:
+                await sender.send("❌ Ошибка удаления")
+            return
+        if len(args) < 2:
+            await sender.send("⚠️ `.remind <текст> <минуты>`")
+            return
+        try:
+            minutes = int(args[-1])
+            if minutes < 1 or minutes > 60 * 24 * 7:
+                raise ValueError
+            remind_text = " ".join(args[:-1])
+            remind_at = datetime.now() + timedelta(minutes=minutes)
+            rid = save_reminder(user_id, sender.chat_id, remind_text, remind_at)
+            await sender.send(f"✅ Напоминание #{rid} через {minutes} мин")
+        except ValueError:
+            await sender.send("❌ Укажи время в минутах (от 1 до 10080)")
+        return
+
+    # ---------- SCHEDULE (расписание) ----------
+    if cmd == "schedule" or cmd == "rasp" or cmd == "расписание":
+        st = get_schedule_settings(user_id)
+        # сохраняем chat_id для рассылки
+        save_schedule_settings(user_id, chat_id=sender.chat_id)
+        if not args:
+            msg = "📅 *Расписание*\n\n"
+            msg += f"Утро: {st['morning_time']} | Вечер: {st['evening_time']}\n"
+            msg += f"Рассылка: {'вкл' if st['enabled'] else 'выкл'} | Каникулы: {'да' if st['vacation'] else 'нет'}\n"
+            if st['changes']:
+                msg += f"Изменения ({st['changes_date']}): {st['changes']}\n"
+            msg += "\nКоманды:\n"
+            msg += ".schedule add <день> <время> <предмет> [заметка]\n"
+            msg += ".schedule del <id>\n"
+            msg += ".schedule list\n"
+            msg += ".schedule today / tomorrow\n"
+            msg += ".schedule vacation on|off\n"
+            msg += ".schedule changes <текст> | clear\n"
+            msg += ".schedule time morning|evening HH:MM\n"
+            msg += ".schedule on|off\n"
+            await sender.send(msg)
+            return
+        sub = args[0].lower()
+        if sub in ("on", "off", "вкл", "выкл"):
+            save_schedule_settings(user_id, enabled=1 if sub in ("on", "вкл") else 0)
+            await sender.send("✅ Рассылка " + ("включена" if sub in ("on", "вкл") else "выключена"))
+            return
+        if sub == "vacation":
+            val = args[1].lower() if len(args) > 1 else ""
+            on = val in ("on", "вкл", "1", "да", "yes")
+            save_schedule_settings(user_id, vacation=1 if on else 0)
+            await sender.send("🏖 Каникулы " + ("включены" if on else "выключены"))
+            return
+        if sub == "changes":
+            if len(args) > 1 and args[1].lower() == "clear":
+                save_schedule_settings(user_id, changes="", changes_date="")
+                await sender.send("✅ Изменения очищены")
+                return
+            txt = " ".join(args[1:])
+            if not txt:
+                await sender.send("⚠️ .schedule changes <текст>")
+                return
+            save_schedule_settings(user_id, changes=txt, changes_date=datetime.now().date().isoformat())
+            await sender.send("✅ Изменения сохранены")
+            return
+        if sub == "time":
+            if len(args) < 3:
+                await sender.send("⚠️ .schedule time morning|evening HH:MM")
+                return
+            which = args[1].lower()
+            t = args[2]
+            if not re.match(r"^\d{1,2}:\d{2}$", t):
+                await sender.send("❌ Формат времени HH:MM")
+                return
+            if which in ("morning", "утро"):
+                save_schedule_settings(user_id, morning_time=t)
+            elif which in ("evening", "вечер"):
+                save_schedule_settings(user_id, evening_time=t)
+            else:
+                await sender.send("⚠️ morning или evening")
+                return
+            await sender.send("✅ Время обновлено")
+            return
+        if sub == "add":
+            # .schedule add <день> <время> <предмет> [заметка...]
+            if len(args) < 4:
+                await sender.send("⚠️ .schedule add <день> <время> <предмет>")
+                return
+            day = parse_day(args[1])
+            if day is None:
+                await sender.send("❌ Неизвестный день. Примеры: пн, вт, 0-6, сегодня, завтра")
+                return
+            t = args[2]
+            if not re.match(r"^\d{1,2}:\d{2}$", t):
+                await sender.send("❌ Формат времени HH:MM")
+                return
+            subject = args[3]
+            note = " ".join(args[4:]) if len(args) > 4 else ""
+            rid = add_schedule_item(user_id, day, t, subject, note)
+            await sender.send(f"✅ Добавлено #{rid}: {DAYS_RU[day]} {t} — {subject}")
+            return
+        if sub == "del" or sub == "delete":
+            if len(args) < 2:
+                await sender.send("⚠️ .schedule del <id>")
+                return
+            try:
+                delete_schedule_item(user_id, int(args[1]))
+                await sender.send("✅ Удалено")
+            except Exception:
+                await sender.send("❌ Ошибка удаления")
+            return
+        if sub == "list":
+            items = get_schedule_items(user_id)
+            if not items:
+                await sender.send("ℹ️ Расписание пусто")
+                return
+            msg = "📋 *Всё расписание*\n"
+            cur = None
+            for r in items:
+                if cur != r['day_of_week']:
+                    cur = r['day_of_week']
+                    msg += f"\n*{['Пн','Вт','Ср','Чт','Пт','Сб','Вс'][cur]}*\n"
+                line = f"  #{r['item_id']} {r['time']} — {r['subject']}"
+                if r['note']:
+                    line += f" ({r['note']})"
+                msg += line + "\n"
+            await sender.send(msg)
+            return
+        if sub in ("today", "сегодня"):
+            await sender.send(format_schedule_for_day(user_id, datetime.now().weekday(), "📅 Сегодня"))
+            return
+        if sub in ("tomorrow", "завтра"):
+            await sender.send(format_schedule_for_day(user_id, (datetime.now()+timedelta(days=1)).weekday(), "📅 Завтра"))
+            return
+        if sub == "clear":
+            if len(args) < 2:
+                await sender.send("⚠️ .schedule clear <день>")
+                return
+            day = parse_day(args[1])
+            if day is None:
+                await sender.send("❌ Неизвестный день")
+                return
+            delete_schedule_day(user_id, day)
+            await sender.send(f"✅ {['Пн','Вт','Ср','Чт','Пт','Сб','Вс'][day]} очищен")
+            return
+        if sub == "copy":
+            if len(args) < 3:
+                await sender.send("⚠️ .schedule copy <от> <до>")
+                return
+            src = parse_day(args[1]); dst = parse_day(args[2])
+            if src is None or dst is None:
+                await sender.send("❌ Неизвестный день")
+                return
+            copy_schedule_day(user_id, src, dst)
+            await sender.send(f"✅ Скопировано {['Пн','Вт','Ср','Чт','Пт','Сб','Вс'][src]} → {['Пн','Вт','Ср','Чт','Пт','Сб','Вс'][dst]}")
+            return
+        if sub in ("show", "day"):
+            if len(args) < 2:
+                await sender.send("⚠️ .schedule show <день>")
+                return
+            day = parse_day(args[1])
+            if day is None:
+                await sender.send("❌ Неизвестный день")
+                return
+            await sender.send(format_schedule_for_day(user_id, day))
+            return
+        await sender.send("❓ Неизвестная подкоманда. `.schedule` — справка")
+
+    # ---------- WEATHER ----------
+    if cmd == "weather":
+        if not args:
+            await sender.send("⚠️ `.weather <город>`")
+            return
+        city = " ".join(args)
+        status_msg = await sender.send(f"🌤 *Погода в {city}*...")
+        data = await fetch_weather(city)
+
+        if not data:
+            await sender.edit(status_msg.message_id, "❌ Не удалось получить погоду. Попробуй позже.")
+            return
+
+        await sender.edit(
+            status_msg.message_id,
+            header(f"🌤 ПОГОДА В {city.upper()}", "🌤")
+            + f"🌡 Температура: *{data['temp']}°C* (ощущ. {data['feels']}°C)\n"
+            + f"📋 Состояние: *{data['desc']}*\n"
+            + f"💨 Ветер: *{data['wind']} км/ч*\n"
+            + f"💧 Влажность: *{data['humidity']}%*"
+            + footer(),
+        )
+        return
+
+    # ---------- TRANSLATE ----------
+    if cmd == "translate":
+        text = await need_reply_text()
+        if not text:
+            return
+        status_msg = await sender.send("🌍 *Перевожу...*")
+        translated = ""
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://api.mymemory.translated.net/get",
+                        params={"q": text[:500], "langpair": "auto|ru"},
+                        timeout=aiohttp.ClientTimeout(total=45),
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            translated = d.get("responseData", {}).get("translatedText", "")
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+
+        if translated:
+            await sender.edit(
+                status_msg.message_id,
+                header("🌍 ПЕРЕВОД", "🌍")
+                + f"📝 *Оригинал:*\n{text[:200]}\n\n"
+                + f"🇷🇺 *Перевод:*\n{translated}"
+                + footer(),
+            )
+        else:
+            await sender.edit(status_msg.message_id, "❌ Не удалось перевести. Попробуй позже.")
+        return
+
+    # ---------- WIKI ----------
+    if cmd == "wiki":
+        if not args:
+            await sender.send("⚠️ `.wiki <запрос>`")
+            return
+        query = " ".join(args)
+        status_msg = await sender.send(f"📚 *Ищу: {query}*")
+        page_data = None
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://ru.wikipedia.org/w/api.php",
+                        params={
+                            "action": "query",
+                            "format": "json",
+                            "prop": "extracts|info",
+                            "exintro": "1",
+                            "explaintext": "1",
+                            "redirects": "1",
+                            "inprop": "url",
+                            "titles": query,
+                        },
+                        headers={"User-Agent": "SaveModBot/1.0 (https://t.me/SavemodKopiy_bot)"},
+                        timeout=aiohttp.ClientTimeout(total=40),
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            pages = d.get("query", {}).get("pages", {})
+                            page_data = next(iter(pages.values())) if pages else {}
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+
+        if not page_data:
+            await sender.edit(status_msg.message_id, "❌ Ошибка поиска. Попробуй позже.")
+            return
+
+        extract = (page_data.get("extract") or "").strip()
+        if not extract:
+            await sender.edit(
+                status_msg.message_id, f"❌ Ничего не найдено по запросу «{query}»"
+            )
+            return
+
+        title = page_data.get("title", query)
+        url = page_data.get("fullurl", "")
+        await sender.edit(
+            status_msg.message_id,
+            header("📚 ВИКИПЕДИЯ", "📚")
+            + f"🔍 *{title}*\n\n{extract[:800]}\n\n🔗 {url}"
+            + footer(),
+        )
+        return
+
+    # ---------- IP ----------
+    if cmd == "ip":
+        if not args:
+            await sender.send("⚠️ `.ip <IP-адрес>`")
+            return
+        ip = args[0]
+        ip_data = None
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        f"http://ip-api.com/json/{ip}", timeout=aiohttp.ClientTimeout(total=40)
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            if d.get("status") == "success":
+                                ip_data = d
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+
+        if ip_data:
+            await sender.send(
+                header("🌐 ИНФО ПО IP", "🌐")
+                + f"📡 IP: `{ip}`\n"
+                + f"🌍 Страна: {ip_data.get('country', '—')}\n"
+                + f"🏙 Регион: {ip_data.get('regionName', '—')}\n"
+                + f"🏙 Город: {ip_data.get('city', '—')}\n"
+                + f"🏢 ISP: {ip_data.get('isp', '—')}\n"
+                + f"🏢 Орг: {ip_data.get('org', '—')}"
+                + footer()
+            )
+        else:
+            await sender.send("❌ Неверный IP или ошибка запроса")
+        return
+
+    # ---------- CHECK ----------
+    if cmd == "check":
+        if not message.reply_to_message or not message.reply_to_message.document:
+            await sender.send("❌ Ответь на сообщение с файлом")
+            return
+        doc = message.reply_to_message.document
+        await sender.send(
+            header("📄 АНАЛИЗ ФАЙЛА", "📄")
+            + f"📎 Имя: {doc.file_name}\n"
+            + f"📦 Размер: {doc.file_size:,} байт\n"
+            + f"📁 Тип: {doc.mime_type or 'неизвестно'}"
+            + footer()
+        )
+        return
+
+    # ---------- SW ----------
+    if cmd == "sw":
+        text = await need_reply_text()
+        if not text:
+            return
+        await sender.send("✨ " + "".join(RU_EN.get(c.lower(), c) for c in text))
+        return
+
+    # ---------- MUTE / UNMUTE ----------
+    if cmd in ('mute', 'unmute'):
+        unmute = cmd == "unmute"
+        target_id = None
+        target_name = None
+        if message.reply_to_message and message.reply_to_message.from_user:
+            tu = message.reply_to_message.from_user
+            target_id = tu.id
+            target_name = tu.first_name or str(tu.id)
+        elif getattr(message.chat, "type", None) == "private" and message.chat.id != user_id:
+            target_id = message.chat.id
+            target_name = getattr(message.chat, "first_name", None) or str(message.chat.id)
+        if target_id is None:
+            await sender.send("❌ Ответь на сообщение пользователя")
+            return
+        if not unmute and target_id == user_id:
+            await sender.send("❌ Нельзя замутить себя!")
+            return
+        if unmute:
+            remove_muted(target_id, sender.chat_id)
+            await sender.send(f"🔊 {target_name} размучен.")
+        else:
+            add_muted(target_id, sender.chat_id, user_id)
+            await sender.send(f"🔇 {target_name} замучен. Его сообщения будут удаляться.")
+        return
+
+    # ---------- AFK ----------
+    if cmd == "afk":
+        if args:
+            set_afk(user_id, " ".join(args))
+            await sender.send(f"✅ AFK включён: {' '.join(args)}")
+        else:
+            remove_afk(user_id)
+            await sender.send("✅ AFK выключен")
+        return
+
+    # ---------- ANTIMUTE ----------
+    if cmd == "antimute":
+        new_val = not get_antimute(sender.chat_id)
+        set_antimute(sender.chat_id, new_val)
+        await sender.send(f"🛡 Антимут {'включён' if new_val else 'выключен'} для этого чата")
+        return
+
+    # ---------- KAWAII (режим / переписка ответа) ----------
+    if cmd == "kawaii":
+        if args and args[0].lower() in ("on", "off", "вкл", "выкл", "1", "0"):
+            value = args[0].lower() in ("on", "вкл", "1")
+            set_kawaii(user_id, value)
+            await sender.send(f"🌸 Режим кавай {'включён' if value else 'выключен'}")
+            return
+        # Ответ на сообщение — сразу переписываем его в милый стиль
+        reply_text = get_reply_text(message)
+        if reply_text and not args:
+            await sender.send(format_text(reply_text, "kawaii"), parse_mode=None)
+            return
+        if args and len(args) >= 1:
+            # .kawaii <текст> — переписываем текст из команды
+            await sender.send(format_text(" ".join(args), "kawaii"), parse_mode=None)
+            return
+        settings = get_user_settings(user_id)
+        set_kawaii(user_id, not settings["kawaii"])
+        new_state = not settings["kawaii"]
+        await sender.send(
+            f"🌸 Режим кавай {'включён ✨' if new_state else 'выключен'}\n"
+            + (
+                "Теперь твои сообщения будут переписываться в милый стиль автоматически."
+                if new_state
+                else "Сообщения больше не переписываются."
+            )
+        )
+        return
+
+    # ---------- KAWAII (форматирование текста) ----------
+    if cmd in ("uwu", "kawaii_text"):
+        text = await need_reply_text()
+        if not text:
+            return
+        await sender.send(f"🌸 {format_text(text, 'kawaii')}", parse_mode=None)
+        return
+
+    # ---------- FORMATTING ----------
+    if cmd in ("bold", "italic", "monospace", "underline", "leet", "mirror", "slutter", "zalgo"):
+        text = await need_reply_text()
+        if not text:
+            return
+        emoji_map = {
+            "bold": "💪", "italic": "📝", "monospace": "⌨️", "underline": "📏",
+            "leet": "🤖", "mirror": "🪞", "slutter": "🗣", "zalgo": "👹",
+        }
+        md_modes = {"bold", "italic", "monospace", "underline"}
+        formatted = format_text(text, cmd)
+        if cmd in md_modes:
+            await sender.send(f"{emoji_map[cmd]} {formatted}")
+        else:
+            await sender.send(f"{emoji_map[cmd]} {formatted}", parse_mode=None)
+        return
+
+    if cmd in ("upper", "lower", "reverse"):
+        text = await need_reply_text()
+        if not text:
+            return
+        if cmd == "upper":
+            await sender.send(f"🔠 {text.upper()}")
+        elif cmd == "lower":
+            await sender.send(f"🔡 {text.lower()}")
+        else:
+            await sender.send(f"🔄 {text[::-1]}")
+        return
+
+    if cmd == "len":
+        text = await need_reply_text()
+        if not text:
+            return
+        await sender.send(
+            header("📏 ДЛИНА ТЕКСТА", "📏")
+            + f"Символов: *{len(text)}*\n"
+            + f"Слов: *{len(text.split())}*\n"
+            + f"Пробелов: *{text.count(' ')}*"
+            + footer()
+        )
+        return
+
+    # ---------- GAMES ----------
+    if cmd in ("flip", "coin"):
+        await sender.send(f"🪙 {random.choice(['🦅 Орёл', '🪙 Решка'])}")
+        return
+
+    if cmd == "dice":
+        await sender.dice()
+        return
+
+    if cmd in ("dart", "basket", "football", "bowling"):
+        await sender.dice({"dart": "🎯", "basket": "🏀", "football": "⚽", "bowling": "🎳"}[cmd])
+        return
+
+    if cmd == "fortune":
+        await sender.send(random.choice(FORTUNES))
+        return
+
+    if cmd == "love":
+        heart = "❤️" * 5 + "\n" + "❤️" * 7 + "\n" + "❤️" * 9 + "\n" + "❤️" * 7 + "\n" + "❤️" * 5
+        await sender.send("❤️\n" + heart)
+        return
+
+    if cmd == "rps":
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🗿 Камень", callback_data="rps_rock"),
+                    InlineKeyboardButton(text="📄 Бумага", callback_data="rps_paper"),
+                    InlineKeyboardButton(text="✂️ Ножницы", callback_data="rps_scissors"),
+                ]
+            ]
+        )
+        await sender.send(
+            "🎮 *Камень-ножницы-бумага*\nВыбери свой ход:", reply_markup=keyboard
+        )
+        return
+
+    if cmd == "guess":
+        if not args:
+            await sender.send("⚠️ `.guess <число 1-10>`")
+            return
+        try:
+            user_guess = int(args[0])
+            if not 1 <= user_guess <= 10:
+                await sender.send("❌ Число от 1 до 10")
+                return
+            number = random.randint(1, 10)
+            if user_guess == number:
+                await sender.send(f"🎉 УГАДАЛ! Это было {number}!")
+            else:
+                await sender.send(f"❌ Не угадал! Я загадал {number}")
+        except ValueError:
+            await sender.send("❌ Введи число")
+        return
+
+    if cmd == "roulette":
+        number = random.randint(0, 36)
+        color = "🟢 Зелёное" if number == 0 else ("⚫ Чёрное" if number % 2 == 0 else "🔴 Красное")
+        await sender.send(f"🎰 *Рулетка*\nВыпало: *{number}* — {color}")
+        return
+
+    if cmd == "slot":
+        symbols = ["🍒", "🍋", "🍊", "🍇", "🔔", "💎", "7️⃣"]
+        result = [random.choice(symbols) for _ in range(3)]
+        if result[0] == result[1] == result[2]:
+            win = "🎉 ДЖЕКПОТ!"
+        elif len(set(result)) < 3:
+            win = "🎯 Выигрыш!"
+        else:
+            win = "😔 Попробуй ещё!"
+        await sender.send(f"🎰 *Слот*\n{' | '.join(result)}\n\n{win}")
+        return
+
+    if cmd == "ttt":
+        if args and args[0].lower() == "reset":
+            delete_game(user_id)
+            await sender.send("🗑 Игра удалена")
+            return
+        game = get_game(user_id)
+        if game and game.get("ttt"):
+            await sender.send("⚠️ У тебя уже есть активная игра! Выиграй её или удали: `.ttt reset`")
+            return
+        field = [[" "] * 3 for _ in range(3)]
+        save_game(user_id, {"ttt": field})
+        keyboard = [
+            [InlineKeyboardButton(text="⬜", callback_data=f"ttt_{i}_{j}") for j in range(3)]
+            for i in range(3)
+        ]
+        await sender.send(
+            "🎮 *Крестики-нолики*\nТвой ход (X):",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard),
+        )
+        return
+
+    # ---------- WORDLE (игра в слова) ----------
+    RU_WORDS_5 = [
+        "абзац", "аборт", "автор", "адрес", "азарт", "актер", "акция", "альфа", "ампер",
+        "ангар", "анекд", "арбуз", "арена", "армия", "архив", "аспид", "афиша", "бабка",
+        "багаж", "базар", "баксы", "балет", "балка", "бампер", "банан", "бандж", "банкя",
+        "барабан"[:5], "баран", "басня", "батар", "бахча", "башня", "бегун", "бидон",
+        "бизнес"[:5], "билет", "биолог"[:5], "биржа", "битва", "близк"[:5], "бобер",
+        "бокал", "болот", "бомба", "бонус", "бормот"[:5], "ботва", "бочка", "бренч",
+        "букет", "бунт", "бурат"[:5], "бутон", "бытие", "вагон", "вазон", "валет",
+        "вальс", "ванна", "варан", "ведро", "велеть"[:5], "вера"[:5], "весло", "встря"[:5],
+        "вход", "вчера"[:5], "выбор", "выйти", "вялый", "гадать"[:5], "газон", "гамма",
+        "гараж", "гарем", "гладь", "глина", "глубок"[:5], "гнев", "годы", "голов"[:5],
+        "гонка", "гора", "горох", "гость", "грамм", "гранд", "гребя"[:5], "грибы",
+        "груда", "грунт", "грязь", "губка", "гусар", "дается"[:5], "далеко"[:5],
+        "данные"[:5], "дверь", "движок"[:5], "дебют", "декан", "дельта", "день", "дерев"[:5],
+        "джаз", "джинн", "диван", "дизайн"[:5], "длина", "дождь", "должен"[:5], "домик",
+        "дорог"[:5], "доска", "дочка", "дрова", "друг", "дубль", "дупло", "духи", "душа",
+        "ебать"[:5], "едва", "едкий", "жаба", "жажда", "жалко", "жгучий"[:5], "желтый"[:5],
+        "жемчуг"[:5], "женщина"[:5], "жесток"[:5], "живой", "жилет", "журнал"[:5], "забор",
+        "завод", "загар", "закат", "залог", "замер", "занос"[:5], "запах", "заря", "засада"[:5],
+        "звезда"[:5], "звонок"[:5], "здоров"[:5], "земля", "зерно", "значит"[:5], "зонт",
+        "зрачок"[:5], "зубной"[:5], "игрок", "идея", "идиот", "идол", "изба", "изгиб",
+        "измена"[:5], "изучать"[:5], "икона", "икота", "империя"[:5], "инвари"[:5],
+        "индекс"[:5], "инерть"[:5], "интерес"[:5], "ирбис", "ирис", "исход", "история"[:5],
+        "итог", "кабан", "кабин", "кавун", "кадет", "казак", "калитка"[:5], "камень",
+        "канал", "капот", "карта", "каска", "касса", "кашель"[:5], "квас", "квита"[:5],
+        "кедр", "кенгуру"[:5], "кино", "кислый"[:5], "класс", "клерк", "ключ", "книга",
+        "кнопка"[:5], "кобра", "кожа", "колье", "комета"[:5], "конкур"[:5], "контр"[:5],
+        "корабль"[:5], "корпус"[:5], "косой", "кость", "красный"[:5], "кровь", "крутой"[:5],
+        "кубок", "кузен", "кулак", "культ", "кумир", "курить"[:5], "курс", "кутюр"[:5],
+        "лавка", "лагерь"[:5], "ладно", "лакей", "лапка", "ларек", "лебедь"[:5], "левый",
+        "легко", "лекция"[:5], "лента", "лепка", "лесник"[:5], "лететь"[:5], "лиана",
+        "лидер", "лимит", "линия", "лирик", "литр", "лифт", "лицей", "лошадь"[:5], "луна",
+        "лучше", "лысый", "льгот", "любовь"[:5], "люстра"[:5], "лютня", "магия", "мазут",
+        "майор", "макет", "малой", "манго", "марка", "масло", "мастер"[:5], "матрос"[:5],
+        "медный"[:5], "мелкий"[:5], "меньше"[:5], "мера", "место", "мечта", "минута"[:5],
+        "мирный"[:5], "миф", "мнимый"[:5], "модный"[:5], "молния"[:5], "момент"[:5],
+        "море", "мотив", "мотор", "мудрый"[:5], "музей", "музыка"[:5], "мусор", "муха",
+        "набор", "навар", "навык", "надежда"[:5], "наивно"[:5], "найти", "налог", "намек",
+        "нанос", "напит"[:5], "народ", "натиск"[:5], "начало"[:5], "неверный"[:5],
+        "неделя"[:5], "нейлон", "немой", "нерв", "нести", "нефть", "нива", "низкий"[:5],
+        "никто", "нитка", "ничто", "новый", "ноготь"[:5], "ноздря", "номер", "носок",
+        "нужен", "нутро", "нюанс", "оазис", "обмен", "обмен"[:5], "обычно"[:5], "овощи",
+        "овраг", "огонь", "однако"[:5], "олживый"[:5], "опера", "опыт", "орган", "орёл",
+        "осень", "остров"[:5], "отбой", "отбор", "ответ", "отдел", "отказ", "отряд",
+        "охота", "охрана"[:5], "ошпар"[:5], "павлин"[:5], "пазур"[:5], "пакет", "палиц"[:5],
+        "палуба"[:5], "память"[:5], "панель"[:5], "папка", "паром", "паста", "паять",
+        "пекло", "пенал", "пение", "пепел", "перец", "перо", "песок", "петля", "пешком"[:5],
+        "пiazza"[:5], "пирог", "письмо"[:5], "пицца"[:5], "плавь", "планш"[:5], "пласт"[:5],
+        "плечо", "плита", "пляж", "побег", "повар", "погод", "подар"[:5], "поезд",
+        "позор", "покер", "поля", "помощь"[:5], "понять"[:5], "попса", "портр"[:5], "посад"[:5],
+        "поток", "похоже"[:5], "почва", "поэт", "пояс", "прага"[:5], "прелесть"[:5], "принц"[:5],
+        "приют"[:5], "проба", "прогул"[:5], "проект"[:5], "просто"[:5], "птица", "пугать"[:5],
+        "пульт", "пункт", "пурга", "путь", "пчела", "пыль", "пышка"[:5], "пятно", "радар",
+        "радуга"[:5], "разум", "район", "ракета"[:5], "ранец", "рано", "рапир"[:5], "раса",
+        "раствор"[:5], "ребро", "ребус", "регби", "редис"[:5], "режим", "рейс", "рельс",
+        "ремень"[:5], "ресница"[:5], "речка", "рифма", "робот", "ровно", "родео"[:5],
+        "роль", "роман", "роса", "рубеж", "рубль", "ругать"[:5], "рулет"[:5], "руна",
+        "рынок", "рыба", "рысь", "рюкзак"[:5], "рюмка", "рябина"[:5], "садовник"[:5],
+        "самец", "сапог", "сбить", "сбор", "свадьба"[:5], "свежий"[:5], "свет", "свинья"[:5],
+        "связь", "сделка"[:5], "седло", "сезон", "сеньор"[:5], "сила", "символ"[:5], "сирень",
+        "сиски"[:5], "система"[:5], "ситец", "сиять", "сказка"[:5], "скорость"[:5], "скуча"[:5],
+        "слава", "слияние"[:5], "слово", "слон", "слух", "смена", "смех", "смола", "смочь"[:5],
+        "снаряд"[:5], "снег", "собака"[:5], "сова", "совет", "созыв", "сокол", "солон"[:5],
+        "сонный"[:5], "соперник"[:5], "спальня"[:5], "спец"[:5], "список"[:5], "спор", "справа"[:5],
+        "срам", "срок", "стадо", "станок"[:5], "старт", "стекло"[:5], "стена", "стервя"[:5],
+        "стихи", "стойка"[:5], "страница"[:5], "струя", "суббота"[:5], "суета", "супер", "сфера",
+        "схема", "сцена", "счёт", "сюрприз"[:5], "таблица"[:5], "тайга", "также"[:5], "талант"[:5],
+        "танец", "тариф", "тачка", "тварь", "творить"[:5], "театр", "тень", "тепло", "терять"[:5],
+        "тесно", "тетрад"[:5], "тигр", "типичный"[:5], "тире", "титул", "тишина"[:5], "ткач",
+        "товар", "токар"[:5], "толпа", "тонкий"[:5], "топор", "торг", "трава", "трезвый"[:5],
+        "трижды"[:5], "тройка"[:5], "трубка"[:5], "тумба", "тупик", "турист"[:5], "туча",
+        "тыква", "тюрьма"[:5], "убогий"[:5], "убыток"[:5], "уважение"[:5], "ужас", "улица",
+        "уметь", "умный", "улыбка"[:5], "умыть", "унция", "упор", "успех", "утро", "ухать",
+        "уход", "фазан", "факел", "фамилия"[:5], "фанат", "фартук"[:5], "февраль"[:5],
+        "феномен"[:5], "фея", "фибра", "физик", "фильм", "финал", "флаг", "флокс", "фокус",
+        "фольга"[:5], "форма", "фото", "фраза", "фрукт", "функция"[:5], "фураж"[:5], "халат",
+        "хамелеон"[:5], "хата", "хвост", "химия", "хирург"[:5], "хобот", "хозяин"[:5], "холм",
+        "хочется"[:5], "худоба"[:5], "хурма", "царь", "цветок"[:5], "целик", "цемент"[:5],
+        "центр", "цикада"[:5], "цинк", "цирк", "цитра", "цыпленок"[:5], "чайка", "чайник"[:5],
+        "часы", "челн", "человек"[:5], "чемодан"[:5], "чепуха"[:5], "червяк"[:5], "черта",
+        "число", "чистый"[:5], "читать"[:5], "чудо", "чужой", "чулок", "шаблон"[:5], "шанс",
+        "шапка", "шатёр", "шахта"[:5], "шелк", "шепот"[:5], "шерсть"[:5], "шестёрка"[:5],
+        "шишка", "шкаф", "школа"[:5], "шкура", "шланг", "шлем", "шлюз", "шов", "шоколад"[:5],
+        "шорох", "шрам", "штаны", "штора", "штук", "шум", "щека", "щенок"[:5], "эбой"[:5],
+        "эго", "экзамен"[:5], "элемент"[:5], "элита", "эмоция"[:5], "энергия"[:5], "эпатаж"[:5],
+        "эпилог"[:5], "эпитет", "эпоха", "эрудит"[:5], "эскадра"[:5], "этика", "этюд", "эфир",
+        "эффект"[:5], "эшелон"[:5], "юбилей"[:5], "юность", "юноша", "юрист", "юфть", "ягода",
+        "ягоди"[:5], "ядро", "язык", "яйцо", "якорь", "яма", "янтарь"[:5], "яркий"[:5],
+        "ярмарка"[:5], "ясный"[:5], "ятрь", "ячмень"[:5], "ящик", "ящер",
+    ]
+
+    if cmd == "wordle":
+        if args and args[0].lower() == "reset":
+            delete_wordle(user_id)
+            await sender.send("🗑 Игра сброшена")
+            return
+        state = get_wordle(user_id)
+        if state:
+            await sender.send("⚠️ У тебя уже есть активная игра! Заверши её или сбрось: `.wordle reset`")
+            return
+        word = random.choice(RU_WORDS_5)
+        set_wordle(user_id, word)
+        await sender.send(
+            "🟩🟨⬜ *Wordle (5 букв)*\n\n"
+            "Я загадал слово из 5 букв!\n"
+            "Пиши `.w <слово>` для попытки\n"
+            "🟩 — буква на месте\n"
+            "🟨 — буква в слове, но не на месте\n"
+            "⬜ — буквы нет\n\n"
+            f"Попыток: 6"
+        )
+        return
+
+    if cmd == "w":
+        state = get_wordle(user_id)
+        if not state:
+            await sender.send("⚠️ Нет активной игры. Начни: `.wordle`")
+            return
+        if not args:
+            await sender.send("⚠️ `.w <5-буквенное слово>`")
+            return
+        guess = args[0].lower()
+        if len(guess) != 5:
+            await sender.send("⚠️ Слово должно быть из 5 букв")
+            return
+        word = state["word"]
+        attempts = state["attempts"] + 1
+        history = json.loads(state["history"])
+        history.append(guess)
+        update_wordle(user_id, attempts, history)
+
+        result = []
+        word_chars = list(word)
+        guess_chars = list(guess)
+        for i in range(5):
+            if guess_chars[i] == word_chars[i]:
+                result.append("🟩")
+                word_chars[i] = None
+            elif guess_chars[i] in word_chars:
+                result.append("🟨")
+                word_chars[word_chars.index(guess_chars[i])] = None
+            else:
+                result.append("⬜")
+
+        display = ""
+        for i, h in enumerate(history):
+            r = "🟩🟨⬜"
+            # Recalculate for display
+            wc = list(word)
+            gc = list(h)
+            row_result = []
+            for j in range(5):
+                if gc[j] == wc[j]:
+                    row_result.append("🟩")
+                    wc[j] = None
+                elif gc[j] in wc:
+                    row_result.append("🟨")
+                    wc[wc.index(gc[j])] = None
+                else:
+                    row_result.append("⬜")
+            display += f"{i+1}. `{h}` {''.join(row_result)}\n"
+
+        if guess == word:
+            delete_wordle(user_id)
+            update_fun_stats(user_id, "games_won")
+            update_fun_stats(user_id, "games_played")
+            await sender.send(f"🎉 *Угадал!* Слово: `{word}`\n\n{display}\nПопыток: {attempts}")
+        elif attempts >= 6:
+            delete_wordle(user_id)
+            update_fun_stats(user_id, "games_played")
+            await sender.send(f"💀 *Проиграл!* Слово было: `{word}`\n\n{display}")
+        else:
+            await sender.send(f"📝 Попытка {attempts}/6:\n{display}\nПродолжай: `.w <слово>`")
+        return
+
+    # ---------- HANGMAN (виселица) ----------
+    RU_WORDS_HANG = [
+        "программист", "компьютер", "телеграм", "бутерброд", "пельмень", "велосипед",
+        "каштан", "ежедневник", "метеорит", "кенгуру", "крокодил", "альбатрос",
+        "шифропрограмм"[:11], "экскаватор", "паровоз", "бабочка", "радиоузел"[:9],
+        "лабиринт", "аппетит", "блокнот", "галерея", "деревня", "жонглер", "загадка",
+        "интернет"[:9], "капуста", "лекарство"[:9], "машина", "ноутбук", "облако",
+        "памятник"[:8], "ракета", "самолет", "телефон", "ураган", "фонарь", "хоккей",
+        "цветок", "чемодан", "шоколад", "электрон"[:8], "ягодник"[:7], "якорь",
+        "барабан", "вертолет"[:8], "гитара", "дерево", "ежевика", "жираф", "зонт",
+        "игрушка"[:7], "йогурт", "кактус", "лыжник", "музыка", "носорог"[:7],
+        "облако", "пальто", "рисунок"[:7], "собака", "тарелка", "укол", "фишка",
+        "хлеб", "цапля", "черепаха"[:8], "шарик", "ящерица"[:8], "юрист",
+    ]
+
+    if cmd == "hangman":
+        if args and args[0].lower() == "reset":
+            delete_hangman(user_id)
+            await sender.send("🗑 Игра сброшена")
+            return
+        state = get_hangman(user_id)
+        if state:
+            await sender.send("⚠️ У тебя уже есть активная игра! Заверши её или сбрось: `.hangman reset`")
+            return
+        word = random.choice(RU_WORDS_HANG)
+        set_hangman(user_id, word)
+        display = " ".join("_" for _ in word)
+        await sender.send(
+            "🪢 *Виселица*\n\n"
+            f"Слово: `{display}`\n"
+            f"Букв: {len(word)}\n\n"
+            "Пиши `.h <буква>` или `.h слово`\n"
+            "Ошибок: 0/6"
+        )
+        return
+
+    if cmd == "h":
+        state = get_hangman(user_id)
+        if not state:
+            await sender.send("⚠️ Нет активной игры. Начни: `.hangman`")
+            return
+        if not args:
+            await sender.send("⚠️ `.h <буква>`")
+            return
+        guess = args[0].lower()
+        word = state["word"]
+        guessed = json.loads(state["guessed"])
+        wrong = state["wrong"]
+
+        if len(guess) == 1:
+            if guess in guessed:
+                await sender.send("⚠️ Эта буква уже была")
+                return
+            guessed.append(guess)
+            if guess not in word:
+                wrong += 1
+        elif len(guess) == len(word):
+            if guess == word:
+                update_fun_stats(user_id, "games_won")
+                update_fun_stats(user_id, "games_played")
+                delete_hangman(user_id)
+                await sender.send(f"🎉 *Угадал!* Слово: `{word}`")
+                return
+            else:
+                wrong += 1
+        else:
+            await sender.send("⚠️ Введи одну букву или всё слово")
+            return
+
+        update_hangman(user_id, guessed, wrong)
+
+        display = " ".join(ch if ch in guessed else "_" for ch in word)
+        hangman_pics = [
+            "⬜⬜⬜⬜⬜\n⬜\n⬜\n⬜",
+            "⬜⬜⬜⬜⬜\n⬜   O\n⬜\n⬜",
+            "⬜⬜⬜⬜⬜\n⬜   O\n⬜   |\n⬜",
+            "⬜⬜⬜⬜⬜\n⬜   O\n⬜  /|\n⬜",
+            "⬜⬜⬜⬜⬜\n⬜   O\n⬜  /|\\\n⬜",
+            "⬜⬜⬜⬜⬜\n⬜   O\n⬜  /|\\\n⬜  /",
+        ]
+        pic = hangman_pics[min(wrong, 5)]
+
+        if wrong >= 6:
+            update_fun_stats(user_id, "games_played")
+            delete_hangman(user_id)
+            await sender.send(f"💀 *Проиграл!* Слово было: `{word}`\n\n{pic}")
+        elif all(ch in guessed for ch in word):
+            update_fun_stats(user_id, "games_won")
+            update_fun_stats(user_id, "games_played")
+            delete_hangman(user_id)
+            await sender.send(f"🎉 *Угадал!* Слово: `{word}`")
+        else:
+            await sender.send(
+                f"🪢 Виселица\n\n{pic}\n\n"
+                f"Слово: `{display}`\n"
+                f"Буквы: {' '.join(sorted(set(guessed)))}\n"
+                f"Ошибок: {wrong}/6"
+            )
+        return
+
+    # ---------- MEMORY (память) ----------
+    if cmd == "memory":
+        if args and args[0].lower() == "reset":
+            delete_memory(user_id)
+            await sender.send("🗑 Игра сброшена")
+            return
+        state = get_memory(user_id)
+        if state:
+            await sender.send("⚠️ У тебя уже есть активная игра! Заверши её или сбрось: `.memory reset`")
+            return
+        emojis = random.sample(["🍎", "🍌", "🍇", "🍓", "🍊", "🍑", "🍍", "🥝"], 8)
+        cards = emojis + emojis
+        random.shuffle(cards)
+        set_memory(user_id, cards)
+        display = " ".join(f"`{i+1}`" for i in range(16))
+        await sender.send(
+            "🧠 *Память (найди пары)*\n\n"
+            f"Позиции: {display}\n\n"
+            "Пиши `.m <первая> <вторая>` (например `.m 3 7`)\n"
+            "Найди все 8 пар!"
+        )
+        return
+
+    if cmd == "m":
+        state = get_memory(user_id)
+        if not state:
+            await sender.send("⚠️ Нет активной игры. Начни: `.memory`")
+            return
+        if len(args) < 2:
+            await sender.send("⚠️ `.m <номер1> <номер2>`")
+            return
+        try:
+            a, b = int(args[0]) - 1, int(args[1]) - 1
+        except ValueError:
+            await sender.send("⚠️ Введи номера от 1 до 16")
+            return
+        if not (0 <= a < 16 and 0 <= b < 16) or a == b:
+            await sender.send("⚠️ Введи два разных номера от 1 до 16")
+            return
+        cards = json.loads(state["cards"])
+        matched = json.loads(state["matched"])
+        if a in matched or b in matched:
+            await sender.send("⚠️ Одна из карточек уже найдена")
+            return
+
+        if cards[a] == cards[b]:
+            matched.extend([a, b])
+            update_memory(user_id, [], matched)
+            if len(matched) == 16:
+                update_fun_stats(user_id, "games_won")
+                update_fun_stats(user_id, "games_played")
+                delete_memory(user_id)
+                await sender.send(f"🎉 *Все пары найдены!* ({cards[a]})")
+            else:
+                await sender.send(f"✅ Пара найдена! {cards[a]}\nПар осталось: {(16 - len(matched)) // 2}")
+        else:
+            await sender.send(f"❌ Не пара: {cards[a]} и {cards[b]}")
+        return
+
+    # ---------- MATH (быстрый счёт) ----------
+    if cmd == "math":
+        if args and args[0].lower() == "reset":
+            delete_game(user_id)
+            await sender.send("🗑 Игра сброшена")
+            return
+        game = get_game(user_id)
+        if game and game.get("math"):
+            await sender.send("⚠️ Уже есть активная игра! Заверши её или сбрось: `.math reset`")
+            return
+        a = random.randint(1, 50)
+        b = random.randint(1, 50)
+        op = random.choice(["+", "-", "*"])
+        answer = {"+": a + b, "-": a - b, "*": a * b}[op]
+        save_game(user_id, {"math": {"a": a, "b": b, "op": op, "answer": answer, "score": 0, "total": 0}})
+        await sender.send(
+            "🧮 *Быстрый счёт*\n\n"
+            f"Сколько будет: *{a} {op} {b}?*\n\n"
+            "Пиши `.ans <число>`\n"
+            "5 вопросов. Поехали!"
+        )
+        return
+
+    if cmd == "ans":
+        game = get_game(user_id)
+        if not game or not game.get("math"):
+            await sender.send("⚠️ Нет активной игры. Начни: `.math`")
+            return
+        if not args:
+            await sender.send("⚠️ `.ans <число>`")
+            return
+        try:
+            user_ans = int(args[0])
+        except ValueError:
+            await sender.send("❌ Введи число")
+            return
+        math_state = game["math"]
+        math_state["total"] += 1
+        if user_ans == math_state["answer"]:
+            math_state["score"] += 1
+            feedback = "✅ Верно!"
+        else:
+            feedback = f"❌ Неверно! Было: {math_state['answer']}"
+
+        if math_state["total"] >= 5:
+            score = math_state["score"]
+            if score >= 4:
+                update_fun_stats(user_id, "games_won")
+            update_fun_stats(user_id, "games_played")
+            delete_game(user_id)
+            rating = "🏆 Отлично!" if score >= 4 else ("👍 Неплохо" if score >= 3 else "😅 Ещё потренируйся")
+            await sender.send(f"{feedback}\n\n{rating}\nРезультат: *{score}/5*")
+        else:
+            a = random.randint(1, 50)
+            b = random.randint(1, 50)
+            op = random.choice(["+", "-", "*"])
+            answer = {"+": a + b, "-": a - b, "*": a * b}[op]
+            math_state.update({"a": a, "b": b, "op": op, "answer": answer})
+            save_game(user_id, {"math": math_state})
+            await sender.send(
+                f"{feedback}\n\n"
+                f"Вопрос {math_state['total'] + 1}/5\n"
+                f"*{a} {op} {b}* = ?\n"
+                f"Твой счёт: {math_state['score']}"
+            )
+        return
+
+    # ---------- BATTLE (битва с ботом) ----------
+    if cmd == "battle":
+        if args and args[0].lower() == "reset":
+            delete_battle(user_id)
+            await sender.send("🗑 Битва сброшена")
+            return
+        state = get_battle(user_id)
+        if state:
+            await sender.send("⚠️ У тебя уже есть активная битва! Продолжи или сбрось: `.battle reset`")
+            return
+        set_battle(user_id)
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="⚔️ Атака", callback_data="bat_attack"),
+                    InlineKeyboardButton(text="🛡 Защита", callback_data="bat_defend"),
+                    InlineKeyboardButton(text="💚 Лечить", callback_data="bat_heal"),
+                ]
+            ]
+        )
+        await sender.send(
+            "⚔️ *Битва с ботом*\n\n"
+            "Твоё HP: 100 | HP бота: 100\n\n"
+            "Выбери действие:",
+            reply_markup=keyboard,
+        )
+        return
+
+    # ---------- 8BALL (магический шар) ----------
+    if cmd in ("8ball", "шар", "ball"):
+        if not args:
+            await sender.send("⚠️ `.8ball <вопрос>`")
+            return
+        answers = [
+            "🔮 Да, определённо!", "🔮 Без сомнений!", "🔮 Да!", "🔮 Скорее всего.",
+            "🔮 Возможно.", "🔮 Спроси позже.", "🔮 Не могу сказать.",
+            "🔮 Скорее нет.", "🔮 Нет.", "🔮 Нет, ни в коем случае!",
+            "🔮 Глупый вопрос! 😄", "🔮 Звёзды говорят — да! ⭐",
+        ]
+        await sender.send(random.choice(answers))
+        return
+
+    # ---------- RATE (оценка) ----------
+    if cmd == "rate":
+        if not args:
+            await sender.send("⚠️ `.rate <текст>`")
+            return
+        text = " ".join(args)
+        score = random.randint(0, 10)
+        stars = "⭐" * score + "☆" * (10 - score)
+        await sender.send(f"📊 *Оценка*\n\n{text}\n{stars}\n\n{score}/10")
+        return
+
+    # ---------- SHIP (пара) ----------
+    if cmd == "ship":
+        if not args or len(args) < 2:
+            await sender.send("⚠️ `.ship <имя1> <имя2>`")
+            return
+        name1, name2 = args[0], args[1]
+        percent = random.randint(0, 100)
+        hearts = "❤️" * (percent // 10) + "🤍" * (10 - percent // 10)
+        verdict = "💘 Идеальная пара!" if percent >= 80 else (
+            "💕 Отличная пара!" if percent >= 60 else (
+                "🤔 Средне..." if percent >= 40 else (
+                    "😬 Не очень" if percent >= 20 else "💔 Мимо кассы"
+                )
+            )
+        )
+        await sender.send(
+            f"💘 *Совместимость*\n\n{name1} + {name2}\n{hearts}\n\n"
+            f"*{percent}%*\n{verdict}"
+        )
+        return
+
+    # ---------- REACTIONS (реакции) ----------
+    REACTIONS = {
+        "hug": ("🤗", "обнимашки"),
+        "slap": ("👋", "шлепок"),
+        "pat": ("🤚", "поглаживание"),
+        "wink": ("😉", "подмигивание"),
+        "dance": ("💃", "танцует"),
+        "cry": ("😢", "плачет"),
+        "kiss": ("😘", "поцелуй"),
+        "angry": ("😡", "злится"),
+        "smile": ("😊", "улыбается"),
+        "laugh": ("🤣", "смеётся"),
+        "facepalm": ("🤦", "лицепаль"),
+        "think": ("🤔", "задумался"),
+        "clap": ("👏", "аплодирует"),
+        "highfive": ("🙌", "пять"),
+        "poke": ("👉", "тычет"),
+    }
+    if cmd in REACTIONS:
+        emoji, label = REACTIONS[cmd]
+        target = get_target(message)
+        await sender.send(f"{emoji} {target.first_name} {label}!")
+        return
+
+    # ---------- URBAN (город сленга) ----------
+    if cmd == "urban":
+        if not args:
+            await sender.send("⚠️ `.urban <слово>`")
+            return
+        query = " ".join(args)
+        status_msg = await sender.send(f"📖 *Ищу: {query}*")
+        definition = None
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://api.urbandictionary.com/v0/define",
+                        params={"term": query},
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            if d.get("list"):
+                                definition = d["list"][0]["definition"][:400]
+                                example = d["list"][0].get("example", "")[:200]
+                                thumbs = d["list"][0].get("thumbs_up", 0)
+                                await sender.edit(
+                                    status_msg.message_id,
+                                    header("📖 URBAN DICTIONARY", "📖")
+                                    + f"🔍 *{query}*\n\n{definition}\n\n"
+                                    + (f"📝 *Пример:* {example}\n\n" if example else "")
+                                    + f"👍 Лайков: {thumbs}"
+                                    + footer(),
+                                )
+                                return
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+        await sender.edit(status_msg.message_id, f"❌ Не найдено: «{query}»")
+        return
+
+    # ---------- QUOTE (цитата) ----------
+    if cmd == "quote":
+        status_msg = await sender.send("💬 *Ищу цитату...*")
+        quotes = None
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://api.quotable.io/random",
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            quotes = d
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+        if quotes:
+            await sender.edit(
+                status_msg.message_id,
+                header("💬 ЦИТАТА", "💬")
+                + f"_{quotes.get('content', '')}_\n\n— *{quotes.get('author', 'Неизвестен')}*"
+                + footer(),
+            )
+        else:
+            local_quotes = [
+                ("Будь изменением, которое хочешь увидеть в мире.", "Махатма Ганди"),
+                ("Единственный способ делать великую работу — любить то, что делаешь.", "Стив Джобс"),
+                ("Жизнь — это то, что происходит, пока ты строишь другие планы.", "Джон Леннон"),
+                ("Простота — это высшая степень совершенства.", "Леонардо да Винчи"),
+                ("Не бойся врагов, которые атакуют тебя. Бойся друзей, которые обманывают.", "Фридрих Ницше"),
+            ]
+            q, a = random.choice(local_quotes)
+            await sender.edit(
+                status_msg.message_id,
+                header("💬 ЦИТАТА", "💬") + f"_{q}_\n\n— *{a}*" + footer(),
+            )
+        return
+
+    # ---------- CURRENCY (курс валют) ----------
+    if cmd == "currency":
+        if len(args) < 2:
+            await sender.send("⚠️ `.currency <сумма> <валюта>`\nНапример: `.currency 100 USD`")
+            return
+        try:
+            amount = float(args[0])
+        except ValueError:
+            await sender.send("❌ Введи число")
+            return
+        currency = args[1].upper()
+        status_msg = await sender.send(f"💱 *Конвертирую {amount} {currency}...*")
+        rate_data = None
+        for attempt in range(3):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        f"https://api.exchangerate-api.com/v4/latest/{currency}",
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            rate_data = d
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+        if rate_data and "rates" in rate_data:
+            rates = rate_data["rates"]
+            lines = [header(f"💱 {amount} {currency}", "💱")]
+            for target in ["RUB", "EUR", "UAH", "BYN", "KZT", "USD"]:
+                if target in rates and target != currency:
+                    converted = amount * rates[target]
+                    lines.append(f"  {target}: *{converted:,.2f}*")
+            lines.append(footer())
+            await sender.edit(status_msg.message_id, "\n".join(lines))
+        else:
+            await sender.edit(status_msg.message_id, "❌ Не удалось получить курс валют")
+        return
+
+    # ---------- QR (QR-код) ----------
+    if cmd == "qr":
+        if not args:
+            await sender.send("⚠️ `.qr <текст или ссылка>`")
+            return
+        text = " ".join(args)
+        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data={text}"
+        await sender.photo(qr_url, caption=f"📱 QR-код для: {text[:50]}")
+        return
+
+    # ---------- TIMER (таймер) ----------
+    if cmd == "timer":
+        if not args or not args[0].isdigit():
+            await sender.send("⚠️ `.timer <секунды>`")
+            return
+        seconds = min(int(args[0]), 3600)
+        await sender.send(f"⏱ Таймер запущен: {seconds} сек")
+        await asyncio.sleep(seconds)
+        await sender.send(f"⏰ *Таймер! {seconds} сек прошло!*")
+        return
+
+    # ---------- COINFLIP (монетка с записью) ----------
+    if cmd == "coinflip":
+        result = random.choice(["Орёл", "Решка"])
+        await sender.send(f"🪙 *{result}*")
+        return
+
+    # ---------- RANDOM (случайное число) ----------
+    if cmd == "random":
+        if len(args) < 2:
+            lo, hi = 1, 100
+        else:
+            try:
+                lo, hi = int(args[0]), int(args[1])
+            except ValueError:
+                await sender.send("❌ Введи два числа")
+                return
+            if lo > hi:
+                lo, hi = hi, lo
+        await sender.send(f"🎲 Случайное число: *{random.randint(lo, hi)}*")
+        return
+
+    # ---------- DICE ROLL (кубики) ----------
+    if cmd == "roll":
+        count = min(int(args[0]), 10) if args and args[0].isdigit() else 2
+        rolls = [random.randint(1, 6) for _ in range(count)]
+        await sender.send(f"🎲 Кости: {' + '.join(map(str, rolls))} = *{sum(rolls)}*")
+        return
+
+    # ---------- FORTUNE TELLER ----------
+    if cmd == "horoscope":
+        signs = {
+            "овен": "♈", "телец": "♉", "близнецы": "♊", "рак": "♋",
+            "лев": "♌", "дева": "♍", "весы": "♎", "скорпион": "♏",
+            "стрелец": "♐", "козерог": "♑", "водолей": "♒", "рыбы": "♓",
+        }
+        if not args:
+            await sender.send("⚠️ `.horoscope <знак зодиака>`")
+            return
+        sign = args[0].lower()
+        if sign not in signs:
+            await sender.send("❌ Неизвестный знак зодиака")
+            return
+        fortunes = [
+            "Сегодня отличный день для новых начинаний! 🌟",
+            "Будь осторожен с финансами — возможны неожиданные траты. 💸",
+            "Любовь уже рядом — присмотрись к окружению. ❤️",
+            "Твои идеи оценят — не бойся высказаться. 💡",
+            "Сконцентрируйся на главном, остальное подождёт. 🎯",
+            "Сюрприз ждёт тебя сегодня! 🎁",
+            "День благоприятен для учёбы и саморазвития. 📚",
+            "Отдыхай больше — выгорание не за горами. 🧘",
+        ]
+        await sender.send(
+            f"{signs[sign]} *Гороскоп*\n\n"
+            f"Знак: {sign.capitalize()}\n"
+            f"{random.choice(fortunes)}"
+        )
+        return
+
+    # ---------- FUN STATS ----------
+    if cmd == "funstats":
+        s = get_fun_stats(user_id)
+        await sender.send(
+            header("🎮 МОЯ СТАТИСТИКА", "🎮")
+            + f"🏆 Побед: *{s['games_won']}*\n"
+            + f"🎮 Игр сыграно: *{s['games_played']}*\n"
+            + f"😂 Шуток: *{s['jokes_sent']}*"
+            + footer()
+        )
+        return
+
+    # ---------- DELETED (просмотр удалённых) ----------
+    if cmd == "deleted":
+        # В личке бота — показываем последний активный бизнес-чат владельца
+        target_chat = sender.chat_id
+        if sender.conn_id is None:
+            last = get_last_chat(user_id)
+            if last is not None:
+                target_chat = last
+        if args and args[0].lower() == "all":
+            msgs = get_deleted_messages_all(20)
+            if not msgs:
+                await sender.send("🗑 Нет сохранённых удалённых сообщений.")
+                return
+            text = header("🗑 УДАЛЁННЫЕ (ВСЕ ЧАТЫ)", "🗑")
+            for m in msgs:
+                time_str = m["deleted_at"][:16] if m["deleted_at"] else "?"
+                text += f"💬 chat {m['chat_id']} | 👤 {m['user_name']}: {m['text'][:60]}\n"
+                text += f"   ⏱ {time_str}\n\n"
+            text += f"Всего: {len(msgs)}"
+            text += footer()
+            await sender.send(text)
+            return
+        if args and args[0].lower() == "clear":
+            # clear в текущем/последнем чате
+            clear_deleted_messages(target_chat)
+            await sender.send("✅ Сохранённые удалённые сообщения очищены.")
+            return
+        msgs = get_deleted_messages(target_chat, 20)
+        if not msgs:
+            # fallback: показываем из всех чатов
+            msgs = get_deleted_messages_all(20)
+            if not msgs:
+                await sender.send(
+                    "🗑 Нет сохранённых удалённых сообщений.\n\n"
+                    "Удаления приходят из Business-чатов (бот должен видеть сообщения); "
+                    "в обычных чатах Telegram такие события не присылает."
+                )
+                return
+            text = header("🗑 УДАЛЁННЫЕ (ВСЕ ЧАТЫ)", "🗑")
+            for m in msgs:
+                time_str = m["deleted_at"][:16] if m["deleted_at"] else "?"
+                text += f"💬 chat {m['chat_id']} | 👤 {m['user_name']}: {m['text'][:60]}\n"
+                text += f"   ⏱ {time_str}\n\n"
+            text += f"Всего: {len(msgs)}"
+            text += footer()
+            await sender.send(text)
+            return
+        text = header("🗑 УДАЛЁННЫЕ СООБЩЕНИЯ", "🗑")
+        for m in msgs:
+            time_str = m["deleted_at"][:16] if m["deleted_at"] else "?"
+            text += f"👤 {m['user_name']}: {m['text'][:60]}\n"
+            text += f"   ⏱ {time_str}\n\n"
+        text += f"Всего: {len(msgs)}"
+        text += footer()
+        await sender.send(text)
+        return
+
+    # ---------- AUTORESPONDER (автоответчик) ----------
+    if cmd == "auto":
+        if not args:
+            auto = get_autoresponder(sender.chat_id)
+            if auto:
+                status = "✅ Включён" if auto["is_active"] else "❌ Выключен"
+                await sender.send(
+                    header("🤖 АВТООТВЕТЧИК", "🤖")
+                    + f"Статус: {status}\n"
+                    + f"Ответ: {auto['response'] or 'не задан'}\n"
+                    + f"Ключевое слово: {auto['pattern'] or 'любое'}\n\n"
+                    + "Команды:\n"
+                    + "`.auto on` — включить\n"
+                    + "`.auto off` — выключить\n"
+                    + "`.auto set <текст>` — задать ответ\n"
+                    + "`.auto keyword <слово>` — отвечать только на это слово\n"
+                    + "`.auto test` — тест"
+                    + footer()
+                )
+            else:
+                await sender.send(
+                    "🤖 Автоответчик не настроен.\n\n"
+                    "`.auto set <текст>` — задать ответ\n"
+                    "`.auto on` — включить\n"
+                    "`.auto off` — выключить\n"
+                    "`.auto keyword <слово>` — отвечать только на слово"
+                )
+            return
+        action = args[0].lower()
+        if action == "on":
+            set_autoresponder(sender.chat_id, True)
+            await sender.send("✅ Автоответчик включён")
+        elif action == "off":
+            set_autoresponder(sender.chat_id, False)
+            await sender.send("❌ Автоответчик выключен")
+        elif action == "set":
+            if len(args) < 2:
+                await sender.send("⚠️ `.auto set <текст ответа>`")
+                return
+            response_text = " ".join(args[1:])
+            auto = get_autoresponder(sender.chat_id)
+            is_active = auto["is_active"] if auto else True
+            set_autoresponder(sender.chat_id, is_active, response=response_text)
+            await sender.send(f"✅ Ответ задан: {response_text}")
+        elif action == "keyword":
+            if len(args) < 2:
+                set_autoresponder(sender.chat_id, get_autoresponder(sender.chat_id)["is_active"] if get_autoresponder(sender.chat_id) else False, pattern="")
+                await sender.send("✅ Ключевое слово очищено — отвечаю на все сообщения")
+                return
+            keyword = " ".join(args[1:])
+            auto = get_autoresponder(sender.chat_id)
+            is_active = auto["is_active"] if auto else True
+            set_autoresponder(sender.chat_id, is_active, pattern=keyword)
+            await sender.send(f"✅ Отвечаю только на сообщения, содержащие: «{keyword}»")
+        elif action == "test":
+            auto = get_autoresponder(sender.chat_id)
+            if not auto or not auto["response"]:
+                await sender.send("❌ Ответ не задан")
+                return
+            await sender.send(f"🤖 *Тест:* {auto['response']}")
+        else:
+            await sender.send("❌ Неизвестное действие. Смотри `.auto`")
+        return
+
+    # ---------- MTPROTO (ключи для чтения СТАРОЙ истории) ----------
+    if cmd in ("mtproto", "mtproto_api", "apikeys", "мтпрото"):
+        if len(args) < 2 or not args[0].isdigit():
+            await sender.send(
+                "🔑 *MTProto-ключи* — чтобы .history читал СТАРЫЕ сообщения "
+                "(до 5000), а не только новые\n\n"
+                "1. Открой https://my.telegram.org (свой номер)\n"
+                "2. API development tools → создай приложение\n"
+                "3. Скопируй api_id и api_hash и отправь:\n"
+                "`.mtproto <api_id> <api_hash>`\n\n"
+                "Пример: `.mtproto 123456 0123456789abcdef0123456789abcdef`\n\n"
+                "💡 Вход в аккаунт: Telegram блокирует код, введённый в чат. "
+                "Надёжно — запусти на компьютере: `python mtproto_login.py`"
+            )
+            return
+        api_id_val, api_hash_val = args[0], args[1]
+        env_path = os.path.join(BASE_DIR, ".env")
+        try:
+            with open(env_path, encoding="utf-8") as f:
+                env_lines = f.read().splitlines()
+        except OSError:
+            env_lines = []
+        new_lines, has_id, has_hash = [], False, False
+        for ln in env_lines:
+            if ln.startswith("TG_API_ID="):
+                new_lines.append(f"TG_API_ID={api_id_val}")
+                has_id = True
+            elif ln.startswith("TG_API_HASH="):
+                new_lines.append(f"TG_API_HASH={api_hash_val}")
+                has_hash = True
+            else:
+                new_lines.append(ln)
+        if not has_id:
+            new_lines.append(f"TG_API_ID={api_id_val}")
+        if not has_hash:
+            new_lines.append(f"TG_API_HASH={api_hash_val}")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(new_lines) + "\n")
+        # активируем сразу, без перезапуска
+        os.environ["TG_API_ID"] = api_id_val
+        os.environ["TG_API_HASH"] = api_hash_val
+
+        await sender.send("✅ Ключи MTProto сохранены!\n⏳ Проверяю чтение истории…")
+        chat_test = sender.chat_id
+        if sender.conn_id is None:
+            chat_test = get_last_chat(user_id) or chat_test
+        test_msgs = await fetch_history_pyrogram(chat_test, 5, user_id)
+        if test_msgs:
+            await sender.send(
+                f"✅ Работает! Прочитано {len(test_msgs)} старых сообщений.\n\n"
+                "Теперь напиши `.history 3000` — и получишь статистику "
+                "по реальной истории переписки."
+            )
+        else:
+            await sender.send(
+                "⚠️ Ключи сохранены, но прочитать историю не вышло.\n\n"
+                "Нужен вход в аккаунт MTProto:\n"
+                "1. `.login +79001234567` — номер аккаунта\n"
+                "2. код придёт в Telegram\n"
+                "3. `.code <код>` — завершить вход\n\n"
+                "`.history` по собранной ботом части работает и без этого.\n\n"
+                "💡 Надёжный вход без кода в чате: `python mtproto_login.py`"
+            )
+        return
+
+    # ---------- LOGIN (вход в MTProto для чтения старой истории) ----------
+    if cmd in ("login", "логин", "войти"):
+        phone_raw = " ".join(args).strip()
+        digits = "".join(c for c in phone_raw if c.isdigit())
+        if len(digits) < 10:
+            await sender.send(
+                "📱 Нужен номер аккаунта в международном формате:\n"
+                "`.login +79001234567`\n\n"
+                "Код придёт в Telegram (не SMS). Потом: `.code <код>`\n\n"
+                "⚠️ Telegram блокирует вход, если код введён в чат. "
+                "Надёжный способ: `python mtproto_login.py` на компьютере."
+            )
+            return
+        api_id_v = (os.getenv("TG_API_ID") or "").strip()
+        api_hash_v = (os.getenv("TG_API_HASH") or "").strip()
+        if not api_id_v or not api_hash_v:
+            await sender.send(
+                "🔑 Сначала введи ключи: `.mtproto <api_id> <api_hash>`\n"
+                "(my.telegram.org → API development tools)"
+            )
+            return
+        phone = "+" + digits
+
+        # закрываем прошлую попытку
+        prev = pending_mtproto_login.pop(user_id, None)
+        if prev:
+            try:
+                await prev["app"].disconnect()
+            except Exception:
+                pass
+
+        try:
+            from pyrogram import Client
+        except ImportError:
+            await sender.send("⚠️ Pyrogram не установлен: `pip install pyrogram`")
+            return
+        workdir = os.path.join(BASE_DIR, "sessions")
+        app = Client(f"login_{user_id}", api_id=int(api_id_v),
+                     api_hash=api_hash_v, workdir=workdir)
+        await sync_mtproto_time(force=True)
+        try:
+            await asyncio.wait_for(app.connect(), timeout=25)
+        except Exception as e:
+            log.info("MTProto login connect fail: %s", str(e)[:150])
+            try:
+                await app.disconnect()
+            except Exception:
+                pass
+            await sender.send("⚠️ Не удалось подключиться к MTProto. Попробуй через минуту.")
+            return
+        try:
+            stored_uid = await app.storage.user_id()
+        except Exception:
+            stored_uid = None
+        if stored_uid:
+            try:
+                await app.disconnect()
+            except Exception:
+                pass
+            await sender.send(
+                "✅ Сессия уже авторизована!\nНапиши `.history 3000` — старая "
+                "переписка доступна."
+            )
+            return
+        try:
+            sent = await asyncio.wait_for(app.send_code(phone), timeout=25)
+        except Exception as e:
+            log.info("MTProto send_code fail: %s", str(e)[:150])
+            try:
+                await app.disconnect()
+            except Exception:
+                pass
+            await sender.send(
+                f"⚠️ Не удалось отправить код ({type(e).__name__}).\n"
+                "Проверь номер в формате +79001234567 и попробуй ещё раз."
+            )
+            return
+        pending_mtproto_login[user_id] = {
+            "app": app, "phone": phone,
+            "hash": sent.phone_code_hash, "ts": time.time(),
+        }
+        await sender.send(
+            "📤 Код отправлен в **Telegram** (сообщение от Telegram, не SMS).\n\n"
+            "Напиши: `.code <код>`\n"
+            "Код действует ~2 минуты, попытка — 15 минут.\n\n"
+            "⚠️ Если Telegram погасит код (ввод в чат блокируется) — "
+            "войди локально: `python mtproto_login.py`."
+        )
+        return
+
+    if cmd in ("code", "код"):
+        code = "".join(c for c in " ".join(args) if c.isdigit())
+        if not code:
+            await sender.send("⚠️ Пример: `.code 12345`")
+            return
+        pend = pending_mtproto_login.get(user_id)
+        if not pend or time.time() - pend["ts"] > 900:
+            pending_mtproto_login.pop(user_id, None)
+            if pend:
+                try:
+                    await pend["app"].disconnect()
+                except Exception:
+                    pass
+            await sender.send("⌛ Время вышло. Начни заново: `.login +номер`")
+            return
+        try:
+            await asyncio.wait_for(
+                pend["app"].sign_in(pend["phone"], pend["hash"], code), timeout=25
+            )
+        except Exception as e:
+            msg = str(e) or type(e).__name__
+            log.info("MTProto sign_in fail: %s", msg[:150])
+            if "PHONE_CODE_EXPIRED" in msg:
+                resent = False
+                try:
+                    sent2 = await asyncio.wait_for(
+                        pend["app"].resend_code(pend["phone"], pend["hash"]),
+                        timeout=20,
+                    )
+                    pend["hash"] = getattr(sent2, "phone_code_hash", pend["hash"])
+                    pend["ts"] = time.time()
+                    resent = True
+                except Exception as e2:
+                    log.info("MTProto resend_code fail: %s", str(e2)[:150])
+                if resent:
+                    await sender.send(
+                        "♻️ Код истёк — отправил **новый** код в Telegram.\n"
+                        "Введи: `.code <новый код>` (действует ~2 минуты)."
+                    )
+                else:
+                    await sender.send(
+                        "⌛ Код истёк, а переотправить не удалось."
+                    )
+                await sender.send(
+                    "💡 Telegram блокирует вход кодом из чата. Надёжно — "
+                    "`python mtproto_login.py` на компьютере с ботом."
+                )
+                return
+            await sender.send(
+                f"❌ Код не принят: {msg[:150]}\n\n"
+                "Проверь код в сообщении от Telegram и повтори `.code <код>` "
+                "(если прошло больше 2 минут — сначала `.login` заново).\n\n"
+                "💡 Если Telegram гасит код при вводе в чат — войди локально: "
+                "`python mtproto_login.py`."
+            )
+            return
+        pending_mtproto_login.pop(user_id, None)
+        try:
+            await pend["app"].disconnect()
+        except Exception:
+            pass
+        await sender.send(
+            "✅ Вход выполнен! Сессия сохранена.\n⏳ Проверяю чтение старой истории…"
+        )
+        chat_t = sender.chat_id
+        if sender.conn_id is None:
+            chat_t = get_last_chat(user_id) or chat_t
+        test_msgs = await fetch_history_pyrogram(chat_t, 5, user_id)
+        if test_msgs:
+            await sender.send(
+                f"✅ Работает! Прочитано {len(test_msgs)} старых сообщений.\n\n"
+                "Напиши `.history 3000` — получишь статистику по всей переписке."
+            )
+        else:
+            await sender.send(
+                "✅ Авторизация прошла, но прочитать этот чат не удалось — "
+                "возможно, аккаунт из сессии не участник чата.\n\n"
+                "Проверь: `.history` (по накопленной ботом части)."
+            )
+        return
+
+    # ---------- HISTORY (статистика чата) ----------
+    if cmd in ("history", "история", "stats", "стат"):
+        ai_mode = bool(args) and args[0].lower() in ("ai", "ии", "нейро", "нейронка")
+        hargs = args[1:] if ai_mode else args
+        raw = hargs[0].lower() if hargs else ""
+        if not raw:
+            limit = 1000
+        elif raw in ("all", "все", "0"):
+            limit = 30000
+        else:
+            try:
+                limit = max(50, min(30000, int(raw)))
+            except ValueError:
+                await sender.send(
+                    "⚠️ `.history [50-30000]` или `.history all` — например `.history 30000`"
+                )
+                return
+
+        chat_id = sender.chat_id
+        if sender.conn_id is None:
+            # В личке бота — берём последний активный бизнес-чат владельца
+            last = get_last_chat(user_id)
+            if last is None:
+                await sender.send(
+                "📭 Истории пока нет.\n\n"
+                "Бот накапливает переписку в подключённых бизнес-чатах. "
+                "Напиши `.history` прямо в нужном чате — и статистика будет по нему.\n"
+                "Для СТАРОЙ переписки: `.mtproto <api_id> <api_hash>`."
+                )
+                return
+            chat_id = last
+
+        status = await sender.send(f"⏳ Загружаю до {limit} сообщений…")
+
+        info: dict = {}
+        msgs = await fetch_history_pyrogram(chat_id, limit, user_id, info=info)
+        source = "mtproto" if msgs else "db"
+        if not msgs:
+            msgs = get_history_messages(chat_id, limit)
+        if not msgs:
+            await sender.edit(
+                status.message_id,
+                "📭 История пуста.\n\n"
+                "• Напиши `.history` после переписки — бот уже накапливает сообщения.\n"
+                "• Для СТАРОЙ переписки введи ключи: `.mtproto <api_id> <api_hash>`\n"
+                "  (my.telegram.org → API development tools).",
+                parse_mode=None,
+            )
+            return
+
+        try:
+            await sender.delete(status.message_id)
+        except Exception:
+            pass
+
+        # Помечаем удалённые и в MTProto-выборке (ID совпадают с БД)
+        del_ids = get_deleted_ids(chat_id)
+        if del_ids:
+            for m in msgs:
+                if m.get("message_id") in del_ids:
+                    m["deleted"] = 1
+
+        # .history — только локальный анализ (без ИИ); .history ai — + разбор ИИ
+        report = build_history_stats(msgs, user_id, source=source, meta=info,
+                                     include_flags=not ai_mode)
+        await _send_report(sender, report)
+        if ai_mode:
+            await _history_ai(sender, msgs, user_id, source)
+        return
+
+    # ---------- INSTANT (мгновенный автоответ в ЛС) ----------
+    if cmd in ("instant", "instantreply", "мгновенный"):
+        if args and args[0].lower() in ("on", "вкл", "1"):
+            response = " ".join(args[1:]) if len(args) > 1 else None
+            set_instant_reply(user_id, True, response)
+            inst = get_instant_reply(user_id)
+            await sender.send(
+                "⚡ Мгновенный автоответ ВКЛЮЧЁН\n"
+                f"💬 Ответ: {inst['response']}\n\n"
+                "Теперь на каждое входящее сообщение в ЛС сразу придёт ответ "
+                "от твоего имени — даже если сам не отвечаешь.\n"
+                "⚡ `.instant set <текст>` — свой текст (можно `{name}` для имени)"
+            )
+            return
+        if args and args[0].lower() in ("off", "выкл", "0"):
+            set_instant_reply(user_id, False)
+            await sender.send("❌ Мгновенный автоответ выключен")
+            return
+        if args and args[0].lower() == "set":
+            if len(args) < 2:
+                await sender.send("⚠️ `.instant set <текст ответа>`")
+                return
+            response_text = " ".join(args[1:])
+            active = get_instant_reply(user_id)
+            set_instant_reply(user_id, bool(active and active["is_active"]), response_text)
+            await sender.send(f"✅ Ответ задан: {response_text}")
+            return
+        inst = get_instant_reply(user_id)
+        if not inst:
+            await sender.send(
+                "⚡ *Мгновенный автоответ*\n\n"
+                "Отвечает сразу на каждое сообщение в ЛС от твоего имени.\n\n"
+                "`.instant on` — включить (дефолтный текст)\n"
+                "`.instant on <текст>` — включить со своим текстом\n"
+                "`.instant set <текст>` — сменить текст\n"
+                "`.instant off` — выключить"
+            )
+            return
+        state = "включён ✅" if inst["is_active"] else "выключен ❌"
+        await sender.send(
+            f"⚡ Мгновенный автоответ: {state}\n💬 Ответ: {inst['response']}"
+        )
+        return
+
+    # ---------- JOKE (шутка) ----------
+    if cmd in ("joke", "анекдот"):
+        status_msg = await sender.send("😂 *Ищу шутку...*")
+        joke_text = None
+        for attempt in range(2):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        "https://v2.jokeapi.dev/joke/Programming,Miscellaneous?lang=ru",
+                        timeout=aiohttp.ClientTimeout(total=20),
+                    ) as resp:
+                        if resp.status == 200:
+                            d = await resp.json()
+                            if d.get("type") == "single":
+                                joke_text = d.get("joke", "")
+                            elif d.get("type") == "twopart":
+                                joke_text = f"{d.get('setup', '')}\n\n{d.get('delivery', '')}"
+                            break
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+        if not joke_text:
+            local_jokes = [
+                "— Почему программисты путают Хэллоуин и Рождество?\n— Потому что Oct 31 = Dec 25.",
+                "— Сколько программистов нужно, чтобы вкрутить лампочку?\n— Ни одного, это аппаратная проблема.",
+                "— Что сказал 0 числу 8?\n— Классный пояс!",
+                "— Какой язык программирования любят пираты?\n— Р!",
+                "— Почему Java-разработчики путают Рождество и Хэллоуин?\n— Потому что Oct 31 = Dec 25.",
+            ]
+            joke_text = random.choice(local_jokes)
+        update_fun_stats(user_id, "jokes_sent")
+        await sender.edit(status_msg.message_id, f"😂 *Шутка:*\n\n{joke_text}")
+        return
+
+    # ---------- CURRENCY rates (курс ЦБ) ----------
+    if cmd == "weather2":
+        await sender.send("Используй `.weather <город>`")
+        return
+
+    # ---------- FUN ----------
+    if cmd == "choose":
+        if not args:
+            await sender.send("⚠️ `.choose вариант1 | вариант2`")
+            return
+        choices = " ".join(args).split("|")
+        if len(choices) < 2:
+            await sender.send("⚠️ Раздели варианты через `|`")
+            return
+        await sender.send(f"🎲 Я выбираю: *{random.choice(choices).strip()}*")
+        return
+
+    if cmd == "spam":
+        if not args:
+            await sender.send("⚠️ `.spam <текст> [кол-во]`")
+            return
+        text = " ".join(args)
+        count = 5
+        if len(args) > 1 and args[-1].isdigit():
+            count = min(int(args[-1]), 15)
+            text = " ".join(args[:-1])
+        for i in range(count):
+            await sender.send(f"{i + 1}. {text}")
+            await asyncio.sleep(0.15)
+        return
+
+    if cmd == "typing":
+        if not args:
+            await sender.send("⚠️ `.typing <текст>`")
+            return
+        await sender.send("⌨️ Набираю...")
+        await asyncio.sleep(0.8)
+        await sender.send("⌨️ " + " ".join(args))
+        return
+
+    if cmd == "trol":
+        if not args:
+            await sender.send("⚠️ `.trol <текст>`")
+            return
+        words = " ".join(args).split()
+        for i in range(len(words)):
+            await sender.send(" ".join(words[: i + 1]))
+            await asyncio.sleep(0.2)
+        return
+
+    if cmd == "troll":
+        target = get_target(message)
+        for _ in range(3):
+            await sender.send(f"{target.first_name}: {random.choice(TROLLS)}")
+            await asyncio.sleep(0.3)
+        return
+
+    if cmd == "compliment":
+        target = get_target(message)
+        await sender.send(f"{target.first_name}, {random.choice(COMPLIMENTS)}")
+        return
+
+    if cmd == "nk":
+        await sender.send(f"{random.choice(NEKOS)} Ня!")
+        return
+
+    if cmd == "gifts":
+        target = get_target(message)
+        gifts = random.sample(
+            ["Стикерпак", "Премиум", "Аватарка", "Эмодзи-пак", "Бэкграунд", "Реакции"], 3
+        )
+        await sender.send(
+            f"🎁 *Подарки {target.first_name}*\n\n" + "\n".join(f"🎁 {g}" for g in gifts)
+        )
+        return
+
+    if cmd == "short":
+        text = await need_reply_text()
+        if not text:
+            return
+        words = text.split()
+        if len(words) <= 5:
+            await sender.send("⚠️ Слишком коротко")
+            return
+        await sender.send(f"📝 *Кратко:* {' '.join(words[:7])}...")
+        return
+
+    if cmd == "reply":
+        if not message.reply_to_message:
+            await sender.send("❌ Ответь на сообщение")
+            return
+        orig = message.reply_to_message.text or "(без текста)"
+        await sender.send(f"💬 Ответ на: {orig[:80]}")
+        return
+
+    if cmd == "meme":
+        await sender.animation(random.choice(MEMES), caption="🎉 Мем!")
+        return
+
+    # ---------- MEDIA ----------
+    if cmd == "lq":
+        if not message.reply_to_message or not message.reply_to_message.photo:
+            await sender.send("❌ Ответь на фото")
+            return
+        level = 1
+        if args and args[0].isdigit():
+            level = min(int(args[0]), 3)
+        photo = message.reply_to_message.photo[-1]
+        file = await photo.get_file()
+        img_data = await file.download_as_bytearray()
+        img = Image.open(BytesIO(img_data)).convert("RGB")
+        factor = level * 2
+        img = img.resize(
+            (max(1, img.width // factor), max(1, img.height // factor)), Image.Resampling.LANCZOS
+        )
+        img = img.resize((img.width * factor, img.height * factor), Image.Resampling.NEAREST)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=max(1, 20 - level * 5))
+        buf.seek(0)
+        await sender.photo(buf, caption=f"🐶 Шакалил! (ур. {level})")
+        return
+
+    if cmd == "ench":
+        if not message.reply_to_message or not message.reply_to_message.photo:
+            await sender.send("❌ Ответь на фото")
+            return
+        photo = message.reply_to_message.photo[-1]
+        file = await photo.get_file()
+        img_data = await file.download_as_bytearray()
+        img = Image.open(BytesIO(img_data)).convert("RGB")
+        img = ImageEnhance.Contrast(img).enhance(1.3)
+        img = ImageEnhance.Color(img).enhance(1.2)
+        img = ImageEnhance.Sharpness(img).enhance(1.5)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=95)
+        buf.seek(0)
+        await sender.photo(buf, caption="✨ Улучшено!")
+        return
+
+    # ---------- UNKNOWN ----------
+    await sender.send(f"❌ Неизвестная команда: `.{cmd}`\n💡 Список: `.help`")
+
+
+# ============================================================
+# AI — мультипровайдер (бесплатные облачные API + фоллбэки)
+# ============================================================
+
+AI_SYSTEM = (
+    "Ты — полезный ассистент. Отвечай кратко, по-русски, по делу. "
+    "Без лишних вступлений."
+)
+
+# Ключи для провайдеров, совместимых с OpenAI Chat Completions.
+# Пустой ключ = провайдер пропускается.
+OPENAI_COMPAT_PROVIDERS = [
+    {
+        "name": "Groq",
+        "env_key": "GROQ_API_KEY",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+    },
+    {
+        "name": "OpenRouter",
+        "env_key": "OPENROUTER_API_KEY",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
+    },
+    {
+        "name": "Свой OpenAI-совместимый",
+        "env_key": "AI_API_KEY",
+        "url": (os.getenv("AI_BASE_URL") or "").rstrip("/") + "/chat/completions",
+        "model": os.getenv("AI_MODEL", ""),
+    },
+]
+
+
+async def _openai_compat(provider: dict, query: str) -> tuple[str | None, str]:
+    """Запрос к любому OpenAI-совместимому API."""
+    key = os.getenv(provider["env_key"], "").strip()
+    url = provider["url"]
+    if not key or not url.startswith("http"):
+        return None, ""
+    payload = {
+        "model": provider["model"],
+        "messages": [
+            {"role": "system", "content": AI_SYSTEM},
+            {"role": "user", "content": query},
+        ],
+        "temperature": 0.7,
+        "max_tokens": 900,
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                provider["url"],
+                json=payload,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as resp:
+                body = await resp.text()
+                if resp.status == 200:
+                    data = json.loads(body)
+                    text = data["choices"][0]["message"]["content"]
+                    if text and text.strip():
+                        return text.strip(), ""
+                    return None, "Пустой ответ модели"
+                if resp.status in (401, 403):
+                    # ключ невалиден — молча пробуем следующего провайдера
+                    return None, f"{provider['name']}: ключ недействителен ({resp.status})"
+                try:
+                    msg = json.loads(body).get("error", {}).get("message", body)
+                except Exception:
+                    msg = body
+                return None, f"{provider['name']} ({resp.status}): {str(msg)[:150]}"
+    except asyncio.TimeoutError:
+        return None, f"{provider['name']}: таймаут"
+    except Exception as e:
+        return None, f"{provider['name']}: {str(e)[:150]}"
+
+
+async def _pollinations(query: str) -> tuple[str | None, str]:
+    """Pollinations.ai — бесплатно и без ключа. Лимит: 1 ответ / 30 сек на IP,
+    поэтому при 402 ждём и повторяем."""
+    url = "https://text.pollinations.ai/openai"
+    payload = {"model": "openai", "messages": [{"role": "user", "content": query}]}
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url, json=payload, timeout=aiohttp.ClientTimeout(total=50)
+                ) as resp:
+                    body = await resp.text()
+                    if resp.status == 200:
+                        data = json.loads(body)
+                        text = data["choices"][0]["message"]["content"]
+                        if text and text.strip():
+                            return text.strip(), ""
+                        return None, "Пустой ответ модели"
+                    if resp.status == 402 and attempt < 2:
+                        # FREE_LIMIT: ждём окно лимита и повторяем
+                        await asyncio.sleep(31)
+                        continue
+                    return None, f"Pollinations ({resp.status}): {body[:150]}"
+        except asyncio.TimeoutError:
+            return None, "Pollinations: таймаут"
+        except Exception as e:
+            return None, f"Pollinations: {str(e)[:150]}"
+    return None, "Pollinations: лимит исчерпан, попробуй позже"
+
+
+async def _gemini(query: str) -> tuple[str | None, str]:
+    """Google Gemini — если доступен из региона."""
+    if not GEMINI_API_KEY:
+        return None, ""
+    last_error = "Неизвестная ошибка"
+    payload = {
+        "contents": [{"parts": [{"text": f"{AI_SYSTEM}\n\nВопрос: {query}"}]}],
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800, "topP": 0.95},
+    }
+    for api_version in ("v1", "v1beta"):
+        for model in GEMINI_MODELS:
+            url = (
+                f"https://generativelanguage.googleapis.com/{api_version}/models/"
+                f"{model}:generateContent?key={GEMINI_API_KEY}"
+            )
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(
+                        url, json=payload, timeout=aiohttp.ClientTimeout(total=45)
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            try:
+                                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                            except (KeyError, IndexError):
+                                last_error = "Пустой ответ от модели"
+                                continue
+                            if text.strip():
+                                return text.strip(), ""
+                            last_error = "Модель вернула пустой ответ"
+                        else:
+                            body = await resp.text()
+                            try:
+                                msg = json.loads(body).get("error", {}).get("message", body)
+                            except Exception:
+                                msg = body
+                            last_error = f"{model}: {str(msg)[:150]}"
+                            if resp.status not in (400, 404, 429, 503):
+                                # регион/доступ — дальше не пробуем эту модель
+                                continue
+            except asyncio.TimeoutError:
+                last_error = f"{model}: таймаут"
+            except Exception as e:
+                last_error = f"{model}: {str(e)[:150]}"
+    return None, last_error
+
+
+async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, str]:
+    """Возвращает (ответ, ошибка). Идёт по провайдерам, пока один не ответит.
+    Обычный порядок: OpenAI-совместимые -> Pollinations -> Gemini.
+    prefer_quality=True — сначала Gemini (лучше держит язык/формат)."""
+    errors = []
+
+    if prefer_quality and GEMINI_API_KEY:
+        answer, err = await _gemini(query)
+        if answer:
+            return answer, ""
+        if err:
+            errors.append(err)
+
+    for provider in OPENAI_COMPAT_PROVIDERS:
+        if not os.getenv(provider["env_key"], "").strip():
+            continue
+        answer, err = await _openai_compat(provider, query)
+        if answer:
+            return answer, ""
+        if err:
+            errors.append(err)
+
+    if not prefer_quality:
+        # Бесплатный без ключа — работает в любом регионе
+        answer, err = await _pollinations(query)
+        if answer:
+            return answer, ""
+        if err:
+            errors.append(err)
+
+    if GEMINI_API_KEY and not prefer_quality:
+        answer, err = await _gemini(query)
+        if answer:
+            return answer, ""
+        if err:
+            errors.append(err)
+
+    if prefer_quality:
+        answer, err = await _pollinations(query)
+        if answer:
+            return answer, ""
+        if err:
+            errors.append(err)
+
+    return None, "; ".join(errors[:3]) or "Все AI-провайдеры недоступны"
+
+
+_CYR_RE = re.compile(r"[а-яёА-ЯЁ]")
+_LAT_RE = re.compile(r"[A-Za-z]")
+
+
+def _is_russian(text: str, threshold: float = 0.35) -> bool:
+    t = text or ""
+    cyr = len(_CYR_RE.findall(t))
+    lat = len(_LAT_RE.findall(t))
+    return cyr > 0 and cyr / max(1, cyr + lat) >= threshold
+
+
+async def ai_ask_ru(query: str, prefer_quality: bool = True) -> tuple[str | None, str]:
+    """ai_ask + гарантия русского ответа: при английском — повтор с жёстким
+    требованием, иначе ошибка (вызывающий показывает локальный анализ)."""
+    answer, err = await ai_ask(query, prefer_quality=prefer_quality)
+    if answer and _is_russian(answer):
+        return answer, ""
+    hard = ("ВАЖНО: ответ должен быть ИСКЛЮЧИТЕЛЬНО на русском языке. "
+            "Английский запрещён (кроме имён и дословных цитат).\n\n")
+    answer2, err2 = await ai_ask(hard + query, prefer_quality=prefer_quality)
+    if answer2 and _is_russian(answer2):
+        return answer2, ""
+    if answer or answer2:
+        return None, "Модель отвечает не по-русски"
+    return None, err2 or err or "Все AI-провайдеры недоступны"
+
+
+# Совместимость со старыми вызовами/тестами
+async def gemini_ask(query: str) -> tuple[str | None, str]:
+    return await ai_ask(query)
+
+
+# ============================================================
+# CALLBACKS
+# ============================================================
+
+@dp.callback_query(F.data.startswith("menu_"))
+async def menu_callback(callback: CallbackQuery):
+    action = callback.data.split("_", 1)[1]
+    user_id = callback.from_user.id
+
+    if action == "instruction":
+        text = INSTRUCTION_TEXT
+    elif action == "functions":
+        text = FUNCTIONS_TEXT
+    elif action == "support":
+        text = (
+            "🆘 *Поддержка*\n\n"
+            "Проблемы, идеи и баги — пиши разработчику.\n"
+            "Команда `.help` покажет все возможности бота."
+        )
+    elif action == "settings":
+        settings = get_user_settings(user_id)
+        antimute = get_antimute(callback.message.chat.id)
+        text = (
+            "⚙️ *Настройки*\n\n"
+            f"🌸 Кавай: {'включён' if settings['kawaii'] else 'выключен'}\n"
+            f"🛡 Антимут в этом чате: {'включён' if antimute else 'выключен'}\n\n"
+            "Переключай кнопками ниже."
+        )
+        await callback.message.edit_text(
+            text, parse_mode="Markdown", reply_markup=settings_keyboard(settings["kawaii"], antimute)
+        )
+        await callback.answer()
+        return
+    else:
+        text = "❌ Неизвестный раздел"
+
+    await callback.message.edit_text(text, parse_mode="Markdown")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "set_kawaii")
+async def set_kawaii_callback(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    settings = get_user_settings(user_id)
+    new_val = not settings["kawaii"]
+    set_kawaii(user_id, new_val)
+    antimute = get_antimute(callback.message.chat.id)
+    await callback.message.edit_text(
+        "⚙️ *Настройки*\n\n"
+        f"🌸 Кавай: {'включён' if new_val else 'выключен'}\n"
+        f"🛡 Антимут в этом чате: {'включён' if antimute else 'выключен'}\n\n"
+        "Переключай кнопками ниже.",
+        parse_mode="Markdown",
+        reply_markup=settings_keyboard(new_val, antimute),
+    )
+    await callback.answer(f"Кавай {'включён' if new_val else 'выключен'}")
+
+
+@dp.callback_query(F.data == "set_antimute")
+async def set_antimute_callback(callback: CallbackQuery):
+    chat_id = callback.message.chat.id
+    new_val = not get_antimute(chat_id)
+    set_antimute(chat_id, new_val)
+    settings = get_user_settings(callback.from_user.id)
+    await callback.message.edit_text(
+        "⚙️ *Настройки*\n\n"
+        f"🌸 Кавай: {'включён' if settings['kawaii'] else 'выключен'}\n"
+        f"🛡 Антимут в этом чате: {'включён' if new_val else 'выключен'}\n\n"
+        "Переключай кнопками ниже.",
+        parse_mode="Markdown",
+        reply_markup=settings_keyboard(settings["kawaii"], new_val),
+    )
+    await callback.answer(f"Антимут {'включён' if new_val else 'выключен'}")
+
+
+@dp.callback_query(F.data.startswith("rps_"))
+async def rps_callback(callback: CallbackQuery):
+    user_choice = callback.data.split("_")[1]
+    choices = {"rock": "🗿 Камень", "paper": "📄 Бумага", "scissors": "✂️ Ножницы"}
+    beats = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
+
+    user_emoji = choices[user_choice]
+    bot_key = random.choice(list(choices.keys()))
+    bot_emoji = choices[bot_key]
+
+    if user_choice == bot_key:
+        result = "ℹ️ Ничья!"
+    elif beats[user_choice] == bot_key:
+        result = "🎉 Ты победил!"
+    else:
+        result = "😈 Я победил!"
+
+    await callback.message.edit_text(
+        f"🎮 *Результат*\n\nТы: {user_emoji}\nЯ: {bot_emoji}\n\n{result}",
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+def ttt_winner(field) -> str | None:
+    lines = (
+        [list(row) for row in field]
+        + [[field[r][c] for r in range(3)] for c in range(3)]
+        + [[field[i][i] for i in range(3)], [field[i][2 - i] for i in range(3)]]
+    )
+    for line in lines:
+        if line[0] == line[1] == line[2] and line[0] != " ":
+            return line[0]
+    return None
+
+
+def ttt_bot_move(field) -> bool:
+    for i in range(3):
+        for j in range(3):
+            if field[i][j] == " ":
+                field[i][j] = "O"
+                return True
+    return False
+
+
+def ttt_full(field) -> bool:
+    return all(field[r][c] != " " for r in range(3) for c in range(3))
+
+
+@dp.callback_query(F.data.startswith("ttt_"))
+async def ttt_callback(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    game = get_game(user_id)
+    if not game or not game.get("ttt"):
+        await callback.answer("❌ Игра устарела", show_alert=True)
+        return
+
+    parts = callback.data.split("_")
+    try:
+        i, j = int(parts[1]), int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer("❌ Некорректный ход", show_alert=True)
+        return
+
+    if not (0 <= i < 3 and 0 <= j < 3):
+        await callback.answer("❌ Некорректный ход", show_alert=True)
+        return
+
+    field = game["ttt"]
+    if field[i][j] != " ":
+        await callback.answer("❌ Клетка занята", show_alert=True)
+        return
+
+    field[i][j] = "X"
+
+    if ttt_winner(field):
+        await callback.message.edit_text("🏆 Ты победил! (X)")
+        delete_game(user_id)
+        await callback.answer()
+        return
+
+    if ttt_full(field):
+        await callback.message.edit_text("🤝 Ничья!")
+        delete_game(user_id)
+        await callback.answer()
+        return
+
+    ttt_bot_move(field)
+
+    if ttt_winner(field):
+        await callback.message.edit_text("🤖 Бот победил! (O)")
+        delete_game(user_id)
+        await callback.answer()
+        return
+
+    if ttt_full(field):
+        await callback.message.edit_text("🤝 Ничья!")
+        delete_game(user_id)
+        await callback.answer()
+        return
+
+    keyboard = []
+    for x in range(3):
+        row = []
+        for y in range(3):
+            if field[x][y] == " ":
+                row.append(InlineKeyboardButton(text="⬜", callback_data=f"ttt_{x}_{y}"))
+            else:
+                row.append(InlineKeyboardButton(text=field[x][y], callback_data="ignore"))
+        keyboard.append(row)
+
+    save_game(user_id, {"ttt": field})
+    await callback.message.edit_text(
+        "🎮 *Крестики-нолики*\nТвой ход (X):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard),
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "ignore")
+async def ignore_callback(callback: CallbackQuery):
+    await callback.answer()
+
+
+# ============================================================
+# BATTLE CALLBACKS
+# ============================================================
+
+@dp.callback_query(F.data.startswith("bat_"))
+async def battle_callback(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    action = callback.data.split("_")[1]
+    state = get_battle(user_id)
+    if not state:
+        await callback.answer("❌ Битва не активна", show_alert=True)
+        return
+
+    hp_player = state["hp_player"]
+    hp_bot = state["hp_bot"]
+
+    # Ход игрока
+    if action == "attack":
+        dmg = random.randint(10, 25)
+        hp_bot = max(0, hp_bot - dmg)
+        player_msg = f"⚔️ Ты атаковал на {dmg} урона!"
+    elif action == "defend":
+        dmg = random.randint(2, 8)
+        hp_player = max(0, hp_player - dmg)
+        player_msg = f"🛡 Ты защитился! Урон по тебе: {dmg}"
+    elif action == "heal":
+        heal = random.randint(10, 20)
+        hp_player = min(100, hp_player + heal)
+        hp_bot = max(0, hp_bot - random.randint(0, 5))
+        player_msg = f"💚 Ты лечишься на {heal} HP!"
+    else:
+        await callback.answer("❌ Неизвестное действие", show_alert=True)
+        return
+
+    # Ход бота
+    if hp_bot > 0 and hp_player > 0:
+        bot_action = random.choice(["attack", "defend", "heal"])
+        if bot_action == "attack":
+            bot_dmg = random.randint(8, 20)
+            hp_player = max(0, hp_player - bot_dmg)
+            bot_msg = f"🤖 Бот атакует на {bot_dmg}!"
+        elif bot_action == "heal":
+            bot_heal = random.randint(5, 15)
+            hp_bot = min(100, hp_bot + bot_heal)
+            bot_msg = f"🤖 Бот лечится на {bot_heal}!"
+        else:
+            bot_msg = "🤖 Бот защищается!"
+    else:
+        bot_msg = ""
+
+    # Проверка конца игры
+    if hp_bot <= 0:
+        update_fun_stats(user_id, "games_won")
+        update_fun_stats(user_id, "games_played")
+        delete_battle(user_id)
+        await callback.message.edit_text(
+            f"🏆 *Ты победил!*\n\n{player_msg}\n\n"
+            f"Твоё HP: {hp_player} | HP бота: 0\n\n"
+            f"`.battle` — новая битва"
+        )
+        await callback.answer()
+        return
+    if hp_player <= 0:
+        update_fun_stats(user_id, "games_played")
+        delete_battle(user_id)
+        await callback.message.edit_text(
+            f"💀 *Ты проиграл!*\n\n{player_msg}\n\n"
+            f"Твоё HP: 0 | HP бота: {hp_bot}\n\n"
+            f"`.battle` — новая битва"
+        )
+        await callback.answer()
+        return
+
+    set_battle(user_id, hp_player, hp_bot)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚔️ Атака", callback_data="bat_attack"),
+                InlineKeyboardButton(text="🛡 Защита", callback_data="bat_defend"),
+                InlineKeyboardButton(text="💚 Лечить", callback_data="bat_heal"),
+            ]
+        ]
+    )
+    await callback.message.edit_text(
+        f"⚔️ *Битва*\n\n"
+        f"Твоё HP: {hp_player} | HP бота: {hp_bot}\n\n"
+        f"{player_msg}\n{bot_msg}\n\n"
+        f"Выбери действие:",
+        reply_markup=keyboard,
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+# ============================================================
+# ERRORS
+# ============================================================
+
+@dp.errors()
+async def error_handler(event: ErrorEvent):
+    log.exception("Ошибка при обработке апдейта: %s", event.exception)
+    update = event.update
+    try:
+        if isinstance(update, Message):
+            await update.answer("❌ Произошла ошибка. Попробуй ещё раз.")
+        elif isinstance(update, CallbackQuery):
+            await update.answer("❌ Ошибка", show_alert=True)
+    except Exception:
+        pass
+
+
+# ============================================================
+# REMINDERS LOOP
+# ============================================================
+
+async def reminders_loop():
+    await asyncio.sleep(5)
+    while True:
+        try:
+            for r in get_due_reminders():
+                conn_id = get_connection(r["user_id"])
+                sender = Sender(r["chat_id"], conn_id)
+                try:
+                    await sender.send(f"⏰ *НАПОМИНАНИЕ:* {r['reminder_text']}")
+                except Exception:
+                    try:
+                        await bot.send_message(
+                            r["user_id"], f"⏰ Напоминание: {r['reminder_text']}"
+                        )
+                    except Exception:
+                        pass
+                delete_reminder(r["user_id"], r["reminder_id"])
+        except Exception as e:
+            log.warning("Ошибка в цикле напоминаний: %s", e)
+        await asyncio.sleep(20)
+
+async def schedule_loop():
+    await asyncio.sleep(10)
+    while True:
+        try:
+            now = datetime.now()
+            today_str = now.date().isoformat()
+            cur_time = now.strftime("%H:%M")
+            for st in get_all_schedule_users():
+                user_id = st["user_id"]
+                conn_id = get_connection(user_id)
+                chat_id = st["chat_id"] or user_id
+                sender = Sender(chat_id, conn_id)
+                if st["morning_time"] == cur_time and st["last_morning"] != today_str:
+                    try:
+                        if st["vacation"]:
+                            await sender.send("🏖 *Каникулы* — уроков нет, отдыхай!")
+                        else:
+                            day = now.weekday()
+                            text = format_schedule_for_day(user_id, day, "🌅 Расписание на сегодня")
+                            if st["changes"] and st["changes_date"] == today_str:
+                                text += f"\n\n⚠️ *Изменения:* {st['changes']}"
+                            await sender.send(text)
+                    except Exception:
+                        try:
+                            await bot.send_message(user_id, "🌅 Расписание на сегодня")
+                        except Exception:
+                            pass
+                    save_schedule_settings(user_id, last_morning=today_str)
+                if st["evening_time"] == cur_time and st["last_evening"] != today_str:
+                    try:
+                        if st["vacation"]:
+                            await sender.send("🏖 *Каникулы* — завтра отдыхаем!")
+                        else:
+                            day = (now + timedelta(days=1)).weekday()
+                            text = format_schedule_for_day(user_id, day, "🌙 Расписание на завтра")
+                            if st["changes"] and st["changes_date"] == today_str:
+                                text += f"\n\n⚠️ *Изменения:* {st['changes']}"
+                            await sender.send(text)
+                    except Exception:
+                        try:
+                            await bot.send_message(user_id, "🌙 Расписание на завтра")
+                        except Exception:
+                            pass
+                    save_schedule_settings(user_id, last_evening=today_str)
+        except Exception as e:
+            log.warning("Ошибка в цикле расписания: %s", e)
+        await asyncio.sleep(30)
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+async def main():
+    log.info("=" * 50)
+    log.info("SAVEMOD BOT запускается")
+    log.info("DB: %s", DB_PATH)
+    log.info("Gemini: %s", GEMINI_MODEL)
+    log.info("AI: %s", "включён" if GEMINI_API_KEY else "выключен (нет ключа)")
+    log.info("=" * 50)
+
+    me = await bot.get_me()
+    log.info("Авторизация OK: @%s (%s)", me.username, me.full_name)
+
+    # Синхронизация уже подключённых бизнес-аккаунтов
+    await sync_business_connections()
+
+    asyncio.create_task(reminders_loop())
+    asyncio.create_task(schedule_loop())
+    # --- Render: веб-сервер для health-check + автопингер ---
+    port = int(os.getenv("PORT", "10000"))
+    from aiohttp import web
+    app = web.Application()
+    async def _health(request):
+        return web.Response(text="OK")
+    app.router.add_get("/", _health)
+    app.router.add_get("/health", _health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info("Web server started on port %s", port)
+
+    async def _autopinger():
+        await asyncio.sleep(30)
+        url = os.getenv("RENDER_EXTERNAL_URL") or f"http://127.0.0.1:{port}/"
+        while True:
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    await sess.get(url, timeout=aiohttp.ClientTimeout(total=10))
+            except Exception as e:
+                log.warning("autopinger failed: %s", e)
+            await asyncio.sleep(600)
+
+    asyncio.create_task(_autopinger())
+    await dp.start_polling(bot, allowed_updates=["message", "callback_query", "business_connection", "business_message", "deleted_business_messages"])
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Остановлено пользователем")
+    except Exception:
+        log.exception("Критическая ошибка")

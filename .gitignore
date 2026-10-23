@@ -1,0 +1,15 @@
+# secrets
+.env
+
+# runtime data
+*.db
+*.log
+sessions/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# temp
+*.tmp

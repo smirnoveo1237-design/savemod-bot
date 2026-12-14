@@ -31,6 +31,8 @@ from aiogram.types import BusinessMessagesDeleted
 from dotenv import load_dotenv
 from PIL import Image, ImageEnhance
 
+import neondb
+
 # --- Кодировка вывода: без этого бот падает на Windows (cp1251) ---
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -61,6 +63,8 @@ log = logging.getLogger("savemod")
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+# Второй ключ — когда у первого кончилась квота
+GEMINI_KEYS = [k for k in (GEMINI_API_KEY, os.getenv("GEMINI_API_KEY_2", "").strip()) if k]
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
 
 # Список моделей для авто-фоллбэка: если основная недоступна/переполнена,
@@ -181,11 +185,25 @@ def init_db():
             CREATE TABLE IF NOT EXISTS deleted_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER,
+                owner_id INTEGER,
                 user_id INTEGER,
                 user_name TEXT,
+                username TEXT,
                 text TEXT,
                 message_id INTEGER,
                 deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS edited_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                owner_id INTEGER,
+                user_id INTEGER,
+                user_name TEXT,
+                username TEXT,
+                message_id INTEGER,
+                old_text TEXT,
+                new_text TEXT,
+                edited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS fun_stats (
                 user_id INTEGER PRIMARY KEY,
@@ -249,7 +267,10 @@ def init_db():
         for _table, _col, _decl in (
             ("chat_history", "message_id", "INTEGER"),
             ("chat_history", "deleted", "INTEGER DEFAULT 0"),
+            ("chat_history", "sender_username", "TEXT"),
             ("deleted_messages", "message_id", "INTEGER"),
+            ("deleted_messages", "username", "TEXT"),
+            ("deleted_messages", "owner_id", "INTEGER"),
         ):
             _cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_table})").fetchall()}
             if _col not in _cols:
@@ -262,6 +283,79 @@ def init_db():
 
 
 init_db()
+# Neon (Postgres) — постоянное хранилище истории; без DATABASE_URL выключен
+NEON_READY = neondb.init_schema()
+
+
+async def neon_call(fn, *args, **kwargs):
+    """Вызов функции Neon в отдельном потоке. Ошибки только пишем в лог."""
+    if not neondb.enabled():
+        return None
+    try:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    except Exception as e:
+        log.warning("Neon: %s", e)
+        return None
+
+
+def tg_user_link(user_id: int | None, username: str | None = None,
+                 name: str = "") -> str:
+    """HTML-ссылка на личный чат с человеком."""
+    uname = (username or "").lstrip("@").strip()
+    title = (name or (f"@{uname}" if uname else str(user_id or "?"))).strip()
+    title = html.escape(title)
+    if uname:
+        return f'<a href="https://t.me/{uname}">{title}</a>'
+    if user_id:
+        return f'<a href="tg://user?id={int(user_id)}">{title}</a>'
+    return title
+
+
+def md_user_link(user_id: int | None, username: str | None = None,
+                 name: str = "") -> str:
+    """Markdown-ссылка на личный чат (для отчётов .deleted / .edits)."""
+    uname = (username or "").lstrip("@").strip()
+    title = (name or (f"@{uname}" if uname else str(user_id or "?"))).strip()
+    if uname:
+        return f"[{title}](https://t.me/{uname})"
+    if user_id:
+        return f"[{title}](tg://user?id={int(user_id)})"
+    return title
+
+
+def tg_chat_link(chat_id: int | None, title: str = "открыть чат") -> str:
+    if not chat_id:
+        return title
+    if chat_id > 0:
+        return f'<a href="tg://user?id={int(chat_id)}">{title}</a>'
+    return f'<a href="https://t.me/c/{abs(int(chat_id))}">{title}</a>'
+
+
+def _deleted_entry(m, show_chat: bool = False) -> str:
+    """Строка отчёта об удалённом сообщении (имя — со ссылкой на ЛС)."""
+    d = dict(m)
+    name = d.get("user_name") or "?"
+    link = md_user_link(d.get("user_id"), d.get("username"), name)
+    when = (d.get("deleted_at") or "?")[:16]
+    body = (d.get("text") or "").replace("\n", " ")[:70]
+    head = f"👤 {link}"
+    if show_chat:
+        head = f"💬 chat {d.get('chat_id')} | " + head
+    return f"{head}: {body}\n   ⏱ {when}\n\n"
+
+
+def _edited_entry(m, show_chat: bool = False) -> str:
+    """Строка отчёта об изменённом сообщении (было → стало)."""
+    d = dict(m)
+    name = d.get("user_name") or "?"
+    link = md_user_link(d.get("user_id"), d.get("username"), name)
+    when = (d.get("edited_at") or "?")[:16]
+    before = (d.get("old_text") or "").replace("\n", " ")[:60] or "(не сохранено)"
+    after = (d.get("new_text") or "").replace("\n", " ")[:60] or "(пусто)"
+    head = f"👤 {link}"
+    if show_chat:
+        head = f"💬 chat {d.get('chat_id')} | " + head
+    return (f"{head}\n   было: {before}\n   стало: {after}\n   ⏱ {when}\n\n")
 
 
 # --- business_connections ---
@@ -611,7 +705,8 @@ _history_inserts = 0
 
 
 def save_history_message(chat_id: int, owner_id: int | None, sender_id: int,
-                         sender_name: str, text: str, message_id: int | None = None):
+                         sender_name: str, text: str, message_id: int | None = None,
+                         sender_username: str | None = None):
     """Накапливаем переписку бизнес-чатов для команды .history."""
     global _history_inserts
     text = (text or "").strip()
@@ -626,9 +721,11 @@ def save_history_message(chat_id: int, owner_id: int | None, sender_id: int,
             if dup:
                 return
         c.execute(
-            "INSERT INTO chat_history (chat_id, owner_id, sender_id, sender_name, text, "
-            "message_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO chat_history (chat_id, owner_id, sender_id, sender_name, "
+            "sender_username, text, message_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (chat_id, owner_id, sender_id, (sender_name or str(sender_id))[:64],
+             (sender_username or "")[:64] or None,
              text[:1000], message_id,
              datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
@@ -654,14 +751,56 @@ def get_history_messages(chat_id: int, limit: int = 500) -> list[dict]:
 
 
 def get_history_row(chat_id: int, message_id: int) -> dict | None:
-    """Одно сообщение истории по telegram message_id (для удалённых)."""
+    """Одно сообщение истории по telegram message_id (для удалённых/изменённых)."""
     with db() as c:
         row = c.execute(
-            "SELECT sender_id, sender_name, text, created_at FROM chat_history "
-            "WHERE chat_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+            "SELECT sender_id, sender_name, sender_username, text, created_at "
+            "FROM chat_history WHERE chat_id = ? AND message_id = ? "
+            "ORDER BY id DESC LIMIT 1",
             (chat_id, message_id),
         ).fetchone()
         return dict(row) if row else None
+
+
+def update_history_text(chat_id: int, message_id: int, text: str):
+    """Новая версия текста — чтобы .history показывал актуальное сообщение."""
+    with db() as c:
+        c.execute(
+            "UPDATE chat_history SET text = ? WHERE chat_id = ? AND message_id = ?",
+            ((text or "")[:1000], chat_id, message_id),
+        )
+
+
+def save_edited_message(chat_id: int, user_id: int, user_name: str, old_text: str,
+                        new_text: str, message_id: int | None = None,
+                        username: str | None = None,
+                        owner_id: int | None = None):
+    """Изменённое сообщение: старая и новая версия."""
+    with db() as c:
+        c.execute(
+            "INSERT INTO edited_messages (chat_id, owner_id, user_id, user_name, "
+            "username, message_id, old_text, new_text) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, owner_id, user_id, (user_name or "")[:64],
+             (username or "")[:64] or None, message_id,
+             (old_text or "")[:4000], (new_text or "")[:4000]),
+        )
+
+
+def get_edited_messages(chat_id: int | None, limit: int = 20):
+    with db() as c:
+        if chat_id is None:
+            return c.execute(
+                "SELECT chat_id, user_id, user_name, username, message_id, old_text, "
+                "new_text, edited_at FROM edited_messages ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return c.execute(
+            "SELECT chat_id, user_id, user_name, username, message_id, old_text, "
+            "new_text, edited_at FROM edited_messages WHERE chat_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (chat_id, limit),
+        ).fetchall()
 
 
 def get_deleted_ids(chat_id: int) -> set[int]:
@@ -714,7 +853,9 @@ def set_instant_reply(user_id: int, is_active: bool, response: str | None = None
 
 # --- deleted messages ---
 def save_deleted_message(chat_id: int, user_id: int, user_name: str, text: str,
-                         message_id: int | None = None):
+                         message_id: int | None = None,
+                         username: str | None = None,
+                         owner_id: int | None = None):
     with db() as c:
         if message_id is not None:
             dup = c.execute(
@@ -724,9 +865,10 @@ def save_deleted_message(chat_id: int, user_id: int, user_name: str, text: str,
             if dup:
                 return
         c.execute(
-            "INSERT INTO deleted_messages (chat_id, user_id, user_name, text, message_id) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (chat_id, user_id, user_name, text, message_id),
+            "INSERT INTO deleted_messages (chat_id, owner_id, user_id, user_name, "
+            "username, text, message_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, owner_id, user_id, (user_name or "")[:64],
+             (username or "")[:64] or None, (text or "")[:4000], message_id),
         )
 
 
@@ -2553,7 +2695,7 @@ HELP_TEXT = """🌟 *SAVEMOD BOT* 🌟
 
 🧠 *AI*
 `.gpt <вопрос>` — спросить ИИ
-`.ai` — какие AI-провайдеры доступны
+`.ai` — живые проверки AI-провайдеров (кто сейчас отвечает)
 
 🎨 *Форматирование* (ответ на сообщение)
 `.bold` `.italic` `.monospace` `.underline` `.leet`
@@ -2627,7 +2769,8 @@ HELP_TEXT = """🌟 *SAVEMOD BOT* 🌟
   (код придёт в Telegram)
 
 🗑 *Удалённые сообщения*
-`.deleted` — последние удалённые сообщения
+`.deleted` — последние удалённые сообщения (со ссылкой на автора)
+`.edits` — последние изменённые сообщения (было → стало)
 `.deleted clear` — очистить
 
 🛡 *Защита*
@@ -2650,6 +2793,7 @@ INSTRUCTION_TEXT = """📖 *Инструкция*
 *Как пользоваться в личке с ботом:*
 Просто напиши `.help` или `/help` — команды работают и там.
 🗑 *Удалённые:* `.deleted` — сохранённые удалённые сообщения (`.deleted all`, `.deleted clear`)
+✏️ *Изменённые:* `.edits` — история правок (`.edits all`)
 🕵️ *OSINT:* `.dox` — поиск по открытым источникам (username, email, телефон, TG)
 
 *Основные команды:*
@@ -2670,6 +2814,7 @@ FUNCTIONS_TEXT = """🧰 *Функционал*
 🤖 *Автоответчик:* `.auto` `.instant`
 📊 *История:* `.history`
 🗑 *Удалённые:* `.deleted`
+✏️ *Изменённые:* `.edits`
 🧠 *AI:* `.gpt`
 🕵️ *OSINT:* `.dox [@ник] [+номер]` — открытые профили с подтверждением,
    только по открытым данным, без баз утечек/номерных баз
@@ -2838,7 +2983,12 @@ async def on_business_message(message: Message):
         save_history_message(
             chat_id, owner_id, from_user.id,
             from_user.first_name or from_user.username or str(from_user.id),
-            text, message.message_id,
+            text, message.message_id, sender_username=from_user.username,
+        )
+        await neon_call(
+            neondb.save_history, chat_id, owner_id, from_user.id,
+            from_user.first_name or from_user.username or str(from_user.id),
+            from_user.username, text, message.message_id,
         )
 
     # --- Сообщения от других людей (режим "читать все сообщения") ---
@@ -2898,6 +3048,7 @@ async def on_business_message(message: Message):
             "chat_id": chat_id,
             "user_id": from_user.id,
             "user_name": from_user.first_name or from_user.username or str(from_user.id),
+            "username": from_user.username or "",
             "text": text,
         }
         # Ограничиваем размер кэша
@@ -2934,42 +3085,109 @@ async def on_business_message(message: Message):
 @dp.deleted_business_messages()
 async def on_deleted_business_messages(deleted: BusinessMessagesDeleted):
     """Сохраняем удалённые сообщения: текст берём из истории (переживает
-    перезапуски), кэш — запасной вариант. Строку в истории помечаем deleted=1."""
+    перезапуски), кэш — запасной вариант. Строку в истории помечаем deleted=1,
+    копию пишем в Neon. Владельцу в ЛС уходит уведомление со ссылкой на
+    личный чат автора сообщения."""
     chat_id = deleted.chat.id if deleted.chat else None
     ids = list(deleted.message_ids or [])
     log.info("deleted_business_messages: chat=%s ids=%s", chat_id, ids[:10])
     if chat_id is None:
         return
+    try:
+        conn = await bot.get_business_connection(deleted.business_connection_id)
+        owner_id = conn.user.id
+    except Exception:
+        owner_id = None
     for msg_id in ids:
-        cached = message_cache.pop((chat_id, msg_id), None)
-        row = get_history_row(chat_id, msg_id)
-        text = (row.get("text") if row else "") or (cached or {}).get("text") or ""
+        cached = message_cache.pop((chat_id, msg_id), None) or {}
+        row = get_history_row(chat_id, msg_id) or {}
+        if not row and neondb.enabled():
+            row = (await neon_call(neondb.get_history_row, chat_id, msg_id)) or {}
+        text = row.get("text") or cached.get("text") or ""
         if not text:
             continue
-        uid = int(row.get("sender_id") or 0) if row else int((cached or {}).get("user_id") or 0)
-        name = ((row.get("sender_name") if row else "")
-                or (cached or {}).get("user_name") or str(uid))
-        save_deleted_message(chat_id, uid, name, text, msg_id)
+        uid = int(row.get("sender_id") or cached.get("user_id") or 0)
+        name = (row.get("sender_name") or cached.get("user_name") or str(uid))
+        uname = (row.get("sender_username") or cached.get("username") or "").lstrip("@")
+        save_deleted_message(chat_id, uid, name, text, msg_id,
+                             username=uname, owner_id=owner_id)
         mark_history_deleted(chat_id, msg_id)
+        await neon_call(neondb.save_deleted, chat_id, owner_id, uid, name, uname,
+                        text, msg_id)
+        await neon_call(neondb.mark_deleted, chat_id, msg_id)
         # Уведомление владельцу в ЛС при удалении в личном чате
-        try:
-            conn = await bot.get_business_connection(deleted.business_connection_id)
-            owner_id = conn.user.id
-        except Exception:
-            owner_id = None
-        if owner_id and (chat_id and chat_id > 0):
+        if owner_id and chat_id > 0:
             try:
                 await bot.send_message(
                     owner_id,
                     f"🗑 <b>Удалено сообщение</b>\n"
-                    f"💬 Чат: <code>{chat_id}</code>\n"
-                    f"👤 От: {name}\n"
+                    f"👤 От: {tg_user_link(uid, uname, name)}\n"
+                    f"💬 Чат: {tg_chat_link(chat_id)} · <code>{chat_id}</code>\n"
                     f"⏱ {datetime.now().strftime('%d.%m %H:%M')}\n\n"
-                    f"<blockquote>{text[:1000]}</blockquote>",
+                    f"<blockquote>{html.escape(text[:1000])}</blockquote>",
                     parse_mode="HTML",
                 )
             except Exception as e:
                 log.warning("notify owner failed: %s", e)
+
+
+@dp.edited_business_message()
+async def on_edited_business_message(message: Message):
+    """Изменённые сообщения: храним старую и новую версию (SQLite + Neon),
+    владельцу в ЛС приходит уведомление со ссылкой на автора."""
+    from_user = message.from_user
+    if not from_user or from_user.is_bot:
+        return
+    conn_id = getattr(message, "business_connection_id", None)
+    chat_id = message.chat.id
+    msg_id = message.message_id
+    new_text = message.text or ""
+    cached = message_cache.get((chat_id, msg_id)) or {}
+    row = get_history_row(chat_id, msg_id) or {}
+    if not row and neondb.enabled():
+        row = (await neon_call(neondb.get_history_row, chat_id, msg_id)) or {}
+    old_text = row.get("text") or cached.get("text") or ""
+    if not new_text and not old_text:
+        return
+    if old_text and old_text == new_text:
+        return
+
+    uid = from_user.id
+    name = from_user.first_name or from_user.username or str(uid)
+    uname = (from_user.username or "").lstrip("@")
+    owner_id = await resolve_owner(conn_id)
+
+    save_edited_message(chat_id, uid, name, old_text, new_text, msg_id,
+                        username=uname, owner_id=owner_id)
+    update_history_text(chat_id, msg_id, new_text)
+    message_cache[(chat_id, msg_id)] = {
+        "chat_id": chat_id,
+        "user_id": uid,
+        "user_name": name,
+        "username": uname,
+        "text": new_text,
+    }
+    await neon_call(neondb.save_edit, chat_id, owner_id, uid, name, uname,
+                    msg_id, old_text, new_text)
+    await neon_call(neondb.update_history_text, chat_id, msg_id, new_text)
+
+    if not owner_id or chat_id <= 0:
+        return
+    before = html.escape(old_text[:1000]) if old_text else "<i>(старый текст не сохранён)</i>"
+    after = html.escape(new_text[:1000]) if new_text else "<i>(сообщение стало пустым)</i>"
+    try:
+        await bot.send_message(
+            owner_id,
+            f"✏️ <b>Изменено сообщение</b>\n"
+            f"👤 От: {tg_user_link(uid, uname, name)}\n"
+            f"💬 Чат: {tg_chat_link(chat_id)} · <code>{chat_id}</code>\n"
+            f"⏱ {datetime.now().strftime('%d.%m %H:%M')}\n\n"
+            f"<b>Было:</b>\n<blockquote>{before}</blockquote>\n"
+            f"<b>Стало:</b>\n<blockquote>{after}</blockquote>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        log.warning("notify owner (edit) failed: %s", e)
 
 
 # ============================================================
@@ -3137,25 +3355,31 @@ async def process_command(message: Message, user_id: int, sender: Sender):
     if cmd in ("gpt", "ai", "ask"):
         # .ai без аргументов — статус AI-провайдеров
         if cmd == "ai" and not args:
-            procs = []
-            for p in OPENAI_COMPAT_PROVIDERS:
-                has_key = bool(os.getenv(p["env_key"], "").strip())
-                procs.append(
-                    f"  {'✅' if has_key else '⚪'} {p['name']}"
-                    + (f" ({p['model']})" if has_key else " — ключ не задан")
-                )
-            procs.append("  ✅ Pollinations.ai — бесплатно, без ключа (1 ответ/30 сек)")
-            procs.append(
-                f"  {'✅' if GEMINI_API_KEY else '⚪'} Google Gemini"
-                + (" (может быть заблокирован в регионе)" if GEMINI_API_KEY else " — ключ не задан")
-            )
-            await sender.send(
-                header("🧠 AI-ПРОВАЙДЕРЫ", "🧠")
-                + "\n".join(procs)
-                + "\n\n⚙️ Задать ключ: `GROQ_API_KEY` / `OPENROUTER_API_KEY` в .env"
-                + "\n💡 `.gpt <вопрос>` — спросить ИИ"
-                + footer()
-            )
+            # Живая проверка: показывает, кто реально отвечает, а не кто есть в .env
+            status_msg = await sender.send("🧠 *Проверяю AI-провайдеров…*")
+            try:
+                checked, unused = await asyncio.wait_for(ai_health(), timeout=90)
+            except asyncio.TimeoutError:
+                checked, unused = [], []
+            lines = ["🧠 *AI-ПРОВАЙДЕРЫ*", "-" * 28]
+            if checked:
+                for pname, ok, detail in checked:
+                    lines.append(f"{'✅' if ok else '❌'} {pname} — {detail}")
+            else:
+                lines.append("⏱ Проверка не уложилась во время, попробуй ещё раз")
+            if unused:
+                lines += ["", "⚪ Без ключа: " + ", ".join(unused)]
+            lines += [
+                "",
+                "⚙️ Ключи и адреса API — в `.env` (список в `.env.example`)",
+                "💡 `.gpt <вопрос>` — спросить ИИ",
+                "🗄 Neon: " + ("✅ подключён" if NEON_READY else "⚪ нет DATABASE_URL"),
+            ]
+            text = "\n".join(lines)
+            try:
+                await sender.edit(status_msg.message_id, text)
+            except TelegramAPIError:
+                await sender.send(text)
             return
         if not args:
             await sender.send("⚠️ `.gpt <вопрос>`\n💡 `.ai` — статус AI-провайдеров")
@@ -4640,52 +4864,78 @@ async def process_command(message: Message, user_id: int, sender: Sender):
         target_chat = sender.chat_id
         if sender.conn_id is None:
             last = get_last_chat(user_id)
+            if last is None and neondb.enabled():
+                last = await neon_call(neondb.get_last_chat, user_id)
             if last is not None:
                 target_chat = last
-        if args and args[0].lower() == "all":
-            msgs = get_deleted_messages_all(20)
-            if not msgs:
-                await sender.send("🗑 Нет сохранённых удалённых сообщений.")
-                return
-            text = header("🗑 УДАЛЁННЫЕ (ВСЕ ЧАТЫ)", "🗑")
-            for m in msgs:
-                time_str = m["deleted_at"][:16] if m["deleted_at"] else "?"
-                text += f"💬 chat {m['chat_id']} | 👤 {m['user_name']}: {m['text'][:60]}\n"
-                text += f"   ⏱ {time_str}\n\n"
-            text += f"Всего: {len(msgs)}"
-            text += footer()
-            await sender.send(text)
-            return
         if args and args[0].lower() == "clear":
             # clear в текущем/последнем чате
             clear_deleted_messages(target_chat)
             await sender.send("✅ Сохранённые удалённые сообщения очищены.")
             return
-        msgs = get_deleted_messages(target_chat, 20)
-        if not msgs:
+        show_all = bool(args) and args[0].lower() == "all"
+        msgs = []
+        if not show_all:
+            msgs = get_deleted_messages(target_chat, 20)
+            if not msgs and neondb.enabled():
+                msgs = await neon_call(neondb.get_deleted, target_chat, 20) or []
+        if not msgs and not show_all:
             # fallback: показываем из всех чатов
+            show_all = True
             msgs = get_deleted_messages_all(20)
-            if not msgs:
-                await sender.send(
-                    "🗑 Нет сохранённых удалённых сообщений.\n\n"
-                    "Удаления приходят из Business-чатов (бот должен видеть сообщения); "
-                    "в обычных чатах Telegram такие события не присылает."
-                )
-                return
-            text = header("🗑 УДАЛЁННЫЕ (ВСЕ ЧАТЫ)", "🗑")
-            for m in msgs:
-                time_str = m["deleted_at"][:16] if m["deleted_at"] else "?"
-                text += f"💬 chat {m['chat_id']} | 👤 {m['user_name']}: {m['text'][:60]}\n"
-                text += f"   ⏱ {time_str}\n\n"
-            text += f"Всего: {len(msgs)}"
-            text += footer()
-            await sender.send(text)
+            if not msgs and neondb.enabled():
+                msgs = await neon_call(neondb.get_deleted, None, 20) or []
+        if show_all and not msgs:
+            await sender.send(
+                "🗑 Нет сохранённых удалённых сообщений.\n\n"
+                "Удаления приходят из Business-чатов (бот должен видеть сообщения); "
+                "в обычных чатах Telegram такие события не присылает."
+            )
             return
-        text = header("🗑 УДАЛЁННЫЕ СООБЩЕНИЯ", "🗑")
+        text = header("🗑 УДАЛЁННЫЕ (ВСЕ ЧАТЫ)" if show_all else "🗑 УДАЛЁННЫЕ СООБЩЕНИЯ", "🗑")
         for m in msgs:
-            time_str = m["deleted_at"][:16] if m["deleted_at"] else "?"
-            text += f"👤 {m['user_name']}: {m['text'][:60]}\n"
-            text += f"   ⏱ {time_str}\n\n"
+            text += _deleted_entry(m, show_chat=show_all)
+        text += f"Всего: {len(msgs)}"
+        text += footer()
+        await sender.send(text)
+        return
+
+    # ---------- EDITS (просмотр изменённых) ----------
+    if cmd in ("edits", "изменённые", "правки"):
+        target_chat = sender.chat_id
+        if sender.conn_id is None:
+            last = get_last_chat(user_id)
+            if last is None and neondb.enabled():
+                last = await neon_call(neondb.get_last_chat, user_id)
+            if last is not None:
+                target_chat = last
+        show_all = bool(args) and args[0].lower() == "all"
+        limit = 20
+        if args:
+            try:
+                limit = max(5, min(100, int(args[0])))
+                show_all = False
+            except ValueError:
+                pass
+        msgs = []
+        if not show_all:
+            msgs = get_edited_messages(target_chat, limit)
+            if not msgs and neondb.enabled():
+                msgs = await neon_call(neondb.get_edited, target_chat, limit) or []
+        if not msgs:
+            show_all = True
+            msgs = get_edited_messages(None, limit)
+            if not msgs and neondb.enabled():
+                msgs = await neon_call(neondb.get_edited, None, limit) or []
+        if not msgs:
+            await sender.send(
+                "✏️ Нет сохранённых изменённых сообщений.\n\n"
+                "Изменения приходят из Business-чатов (бот должен видеть сообщения)."
+            )
+            return
+        text = header("✏️ ИЗМЕНЁННЫЕ (ВСЕ ЧАТЫ)" if show_all else "✏️ ИЗМЕНЁННЫЕ СООБЩЕНИЯ", "✏️")
+        for m in msgs:
+            text += _edited_entry(m, show_chat=show_all)
         text += f"Всего: {len(msgs)}"
         text += footer()
         await sender.send(text)
@@ -5291,38 +5541,96 @@ AI_SYSTEM = (
     "Без лишних вступлений."
 )
 
-# Ключи для провайдеров, совместимых с OpenAI Chat Completions.
-# Пустой ключ = провайдер пропускается.
+# Ключи и адреса провайдеров, совместимых с OpenAI Chat Completions.
+# Порядок = порядок опроса. Нет ключей — провайдер пропускается.
+# Модели: перечисляются через запятую в .env; если не заданы — бот спросит
+# список моделей у провайдера (GET /models) и возьмёт первые рабочие.
+def _split_env(*values: str) -> list[str]:
+    out: list[str] = []
+    for value in values:
+        for part in (value or "").split(","):
+            part = part.strip()
+            if part and part not in out:
+                out.append(part)
+    return out
+
+
+def _env_keys(*names: str) -> list[str]:
+    return [k for k in (os.getenv(n, "").strip() for n in names) if k]
+
+
+def _provider(name: str, base_env: str, base_default: str,
+              key_names: tuple[str, ...], models_env: tuple[str, ...] = (),
+              prefer_free: bool = False) -> dict:
+    base = (os.getenv(base_env, base_default) or "").strip().rstrip("/")
+    models: list[str] = []
+    for env_name in models_env:
+        models = _split_env(*models, os.getenv(env_name, ""))
+    return {"name": name, "base": base, "keys": _env_keys(*key_names),
+            "models": models, "prefer_free": prefer_free}
+
+
 OPENAI_COMPAT_PROVIDERS = [
-    {
-        "name": "Groq",
-        "env_key": "GROQ_API_KEY",
-        "url": "https://api.groq.com/openai/v1/chat/completions",
-        "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-    },
-    {
-        "name": "OpenRouter",
-        "env_key": "OPENROUTER_API_KEY",
-        "url": "https://openrouter.ai/api/v1/chat/completions",
-        "model": os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"),
-    },
-    {
-        "name": "Свой OpenAI-совместимый",
-        "env_key": "AI_API_KEY",
-        "url": (os.getenv("AI_BASE_URL") or "").rstrip("/") + "/chat/completions",
-        "model": os.getenv("AI_MODEL", ""),
-    },
+    _provider("Groq", "GROQ_BASE_URL", "https://api.groq.com/openai/v1",
+              ("GROQ_API_KEY", "GROQ_API_KEY_2"),
+              ("GROQ_MODEL", "GROQ_MODEL_FALLBACK")),
+    _provider("TokenRouter (DeepSeek/GLM)", "TOKENROUTER_BASE_URL",
+              "https://api.tokenrouter.com/v1", ("TOKENROUTER_API_KEY",),
+              ("TOKENROUTER_MODELS",)),
+    _provider("OpenRouter", "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1",
+              ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_2"),
+              ("OPENROUTER_MODEL", "OPENROUTER_MODEL_FALLBACK")),
+    _provider("Requesty", "REQUESTY_BASE_URL", "https://router.requesty.ai/v1",
+              ("REQUESTY_API_KEY",), ("REQUESTY_MODEL",)),
+    _provider("SambaNova", "SAMBANOVA_BASE_URL", "https://api.sambanova.ai/v1",
+              ("SAMBANOVA_API_KEY",), ("SAMBANOVA_MODEL",)),
+    _provider("ElisArt (DeepSeek)", "ELISART_BASE_URL", "https://api.elisart.ru/v1",
+              ("ELISART_API_KEY",), ("ELISART_MODEL",)),
+    _provider("InferX", "INFERX_BASE_URL", "", ("INFERX_API_KEY",),
+              ("INFERX_MODEL",)),
+    _provider("Cohara", "COHARA_BASE_URL", "", ("COHARA_API_KEY",),
+              ("COHARA_MODEL",)),
+    _provider("TokenHarbor", "TOKENHARBOR_BASE_URL", "https://tokenharbor.ai/v1",
+              ("TOKENHARBOR_API_KEY",), ("TOKENHARBOR_MODEL",),
+              prefer_free=True),
+    _provider("Свой OpenAI-совместимый", "AI_BASE_URL", "", ("AI_API_KEY",),
+              ("AI_MODEL",)),
 ]
 
+# Не-чат модели, которые не надо перебирать при авто-обнаружении
+_MODEL_SKIP = ("whisper", "tts", "embed", "moderation", "dall-e", "image",
+               "audio", "transcribe", "speech", "rerank", "ocr", "guard")
+_MODEL_CACHE: dict[str, list[str]] = {}
 
-async def _openai_compat(provider: dict, query: str) -> tuple[str | None, str]:
-    """Запрос к любому OpenAI-совместимому API."""
-    key = os.getenv(provider["env_key"], "").strip()
-    url = provider["url"]
-    if not key or not url.startswith("http"):
-        return None, ""
+
+async def _discover_models(base: str, key: str) -> list[str]:
+    """Список моделей провайдера через GET /models (кэш на процесс)."""
+    if base in _MODEL_CACHE:
+        return _MODEL_CACHE[base]
+    models: list[str] = []
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{base}/models",
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for item in data.get("data") or []:
+                        mid = str(item.get("id") or "").strip()
+                        if mid and not any(bad in mid.lower() for bad in _MODEL_SKIP):
+                            models.append(mid)
+    except Exception as e:  # noqa: BLE001
+        log.info("Список моделей %s недоступен: %s", base, e)
+    _MODEL_CACHE[base] = models
+    return models
+
+
+async def _chat_once(base: str, key: str, model: str,
+                     query: str) -> tuple[str | None, str, bool]:
+    """Один запрос. Возвращает (ответ, ошибка, пробовать_ли_следующую_модель)."""
     payload = {
-        "model": provider["model"],
         "messages": [
             {"role": "system", "content": AI_SYSTEM},
             {"role": "user", "content": query},
@@ -5330,33 +5638,75 @@ async def _openai_compat(provider: dict, query: str) -> tuple[str | None, str]:
         "temperature": 0.7,
         "max_tokens": 900,
     }
+    if model:
+        payload["model"] = model
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                provider["url"],
+                f"{base}/chat/completions",
                 json=payload,
                 headers={"Authorization": f"Bearer {key}"},
                 timeout=aiohttp.ClientTimeout(total=45),
             ) as resp:
                 body = await resp.text()
                 if resp.status == 200:
-                    data = json.loads(body)
-                    text = data["choices"][0]["message"]["content"]
-                    if text and text.strip():
-                        return text.strip(), ""
-                    return None, "Пустой ответ модели"
+                    try:
+                        data = json.loads(body)
+                        text = data["choices"][0]["message"]["content"]
+                    except (KeyError, IndexError, ValueError, TypeError):
+                        return None, "непонятный ответ сервера", True
+                    if isinstance(text, list):
+                        text = "".join(
+                            str(p.get("text", "")) for p in text if isinstance(p, dict)
+                        )
+                    if text and str(text).strip():
+                        return str(text).strip(), "", True
+                    return None, "пустой ответ модели", True
                 if resp.status in (401, 403):
-                    # ключ невалиден — молча пробуем следующего провайдера
-                    return None, f"{provider['name']}: ключ недействителен ({resp.status})"
+                    return None, f"ключ недействителен ({resp.status})", False
+                if resp.status == 429:
+                    return None, "лимит запросов (429)", True
+                if resp.status == 402:
+                    return None, "нужен оплаченный тариф (402)", True
                 try:
                     msg = json.loads(body).get("error", {}).get("message", body)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     msg = body
-                return None, f"{provider['name']} ({resp.status}): {str(msg)[:150]}"
+                if resp.status in (400, 404, 422):
+                    return None, f"модель {model or '?'} недоступна ({resp.status}): {str(msg)[:80]}", True
+                return None, f"{resp.status}: {str(msg)[:100]}", True
     except asyncio.TimeoutError:
-        return None, f"{provider['name']}: таймаут"
-    except Exception as e:
-        return None, f"{provider['name']}: {str(e)[:150]}"
+        return None, "таймаут", True
+    except Exception as e:  # noqa: BLE001
+        return None, str(e)[:120], True
+
+
+async def _openai_compat(provider: dict, query: str,
+                         max_models: int = 6) -> tuple[str | None, str]:
+    """Запрос к OpenAI-совместимому API: перебирает ключи и модели."""
+    base = provider.get("base", "")
+    keys = provider.get("keys") or []
+    if not keys or not base.startswith("http"):
+        return None, ""
+    models = list(provider.get("models") or [])
+    if not models:
+        models = await _discover_models(base, keys[0])
+        if not models:
+            return None, f"{provider['name']}: нет доступных моделей"
+    if provider.get("prefer_free"):
+        # Сначала бесплатные модели (:free / -free): у роутеров они бесплатны
+        models.sort(key=lambda m: 0 if "free" in m.lower() else 1)
+    errors: list[str] = []
+    for key in keys:
+        for model in models[:max_models]:
+            text, err, try_next = await _chat_once(base, key, model, query)
+            if text:
+                return text, ""
+            if err:
+                errors.append(f"{provider['name']}: {err}")
+            if not try_next:
+                break
+    return None, (errors[-1] if errors else f"{provider['name']}: нет ответа")
 
 
 async def _pollinations(query: str) -> tuple[str | None, str]:
@@ -5390,19 +5740,20 @@ async def _pollinations(query: str) -> tuple[str | None, str]:
 
 
 async def _gemini(query: str) -> tuple[str | None, str]:
-    """Google Gemini — если доступен из региона."""
-    if not GEMINI_API_KEY:
+    """Google Gemini — если доступен из региона. Перебирает ключи и модели."""
+    if not GEMINI_KEYS:
         return None, ""
     last_error = "Неизвестная ошибка"
     payload = {
         "contents": [{"parts": [{"text": f"{AI_SYSTEM}\n\nВопрос: {query}"}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800, "topP": 0.95},
     }
-    for api_version in ("v1", "v1beta"):
-        for model in GEMINI_MODELS:
-            url = (
+    for api_key in GEMINI_KEYS:
+        for api_version in ("v1", "v1beta"):
+            for model in GEMINI_MODELS:
+                url = (
                 f"https://generativelanguage.googleapis.com/{api_version}/models/"
-                f"{model}:generateContent?key={GEMINI_API_KEY}"
+                f"{model}:generateContent?key={api_key}"
             )
             try:
                 async with aiohttp.ClientSession() as session:
@@ -5450,7 +5801,7 @@ async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, 
             errors.append(err)
 
     for provider in OPENAI_COMPAT_PROVIDERS:
-        if not os.getenv(provider["env_key"], "").strip():
+        if not provider["keys"]:
             continue
         answer, err = await _openai_compat(provider, query)
         if answer:
@@ -5481,6 +5832,65 @@ async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, 
             errors.append(err)
 
     return None, "; ".join(errors[:3]) or "Все AI-провайдеры недоступны"
+
+
+# ============================================================
+# AI HEALTH — живая проверка каждого провайдера (для `.ai`)
+# ============================================================
+
+async def _probe_openai(provider: dict) -> tuple[str, bool, str]:
+    """Проверка OpenAI-совместимого провайдера живым запросом."""
+    if not (provider.get("base") or "").startswith("http"):
+        return provider["name"], False, "не задан base URL (см. .env)"
+    started = time.monotonic()
+    answer, err = await _openai_compat(provider, "Ответь одним словом: ок", max_models=2)
+    ms = int((time.monotonic() - started) * 1000)
+    if answer:
+        return provider["name"], True, f"{ms} мс"
+    return provider["name"], False, (err or "нет ответа")[:120]
+
+
+async def _probe_gemini() -> tuple[str, bool, str]:
+    if not GEMINI_KEYS:
+        return "Google Gemini", False, "ключ не задан"
+    started = time.monotonic()
+    try:
+        answer, err = await asyncio.wait_for(_gemini("Ответь одним словом: ок"), 40)
+    except asyncio.TimeoutError:
+        return "Google Gemini", False, "таймаут (40 с)"
+    ms = int((time.monotonic() - started) * 1000)
+    if answer:
+        return "Google Gemini", True, f"{ms} мс"
+    return "Google Gemini", False, (err or "нет ответа")[:120]
+
+
+async def _probe_pollinations() -> tuple[str, bool, str]:
+    started = time.monotonic()
+    try:
+        answer, err = await asyncio.wait_for(_pollinations("Ответь одним словом: ок"), 30)
+    except asyncio.TimeoutError:
+        return "Pollinations.ai", False, "лимит/таймаут (30 с)"
+    ms = int((time.monotonic() - started) * 1000)
+    if answer:
+        return "Pollinations.ai", True, f"{ms} мс"
+    return "Pollinations.ai", False, (err or "нет ответа")[:120]
+
+
+async def ai_health() -> tuple[list[tuple[str, bool, str]], list[str]]:
+    """Проверяет все провайдеры живыми запросами (параллельно).
+    Возвращает список результатов и список провайдеров без ключа."""
+    tasks = [_probe_openai(p) for p in OPENAI_COMPAT_PROVIDERS if p["keys"]]
+    tasks.append(_probe_gemini())
+    tasks.append(_probe_pollinations())
+    raw = await asyncio.gather(*tasks, return_exceptions=True)
+    checked: list[tuple[str, bool, str]] = []
+    for item in raw:
+        if isinstance(item, BaseException):
+            checked.append(("провайдер", False, str(item)[:120]))
+        else:
+            checked.append(item)
+    unused = [p["name"] for p in OPENAI_COMPAT_PROVIDERS if not p["keys"]]
+    return checked, unused
 
 
 _CYR_RE = re.compile(r"[а-яёА-ЯЁ]")
@@ -5908,8 +6318,12 @@ async def main():
     log.info("=" * 50)
     log.info("SAVEMOD BOT запускается")
     log.info("DB: %s", DB_PATH)
-    log.info("Gemini: %s", GEMINI_MODEL)
-    log.info("AI: %s", "включён" if GEMINI_API_KEY else "выключен (нет ключа)")
+    log.info("Neon: %s", "подключён" if NEON_READY else "выключен (нет DATABASE_URL)")
+    log.info(
+        "AI-провайдеры с ключом: %s",
+        ", ".join(p["name"] for p in OPENAI_COMPAT_PROVIDERS if p["keys"]) or "нет",
+    )
+    log.info("Gemini: %s", ", ".join(GEMINI_MODELS))
     log.info("=" * 50)
 
     me = await bot.get_me()
@@ -5946,7 +6360,17 @@ async def main():
             await asyncio.sleep(600)
 
     asyncio.create_task(_autopinger())
-    await dp.start_polling(bot, allowed_updates=["message", "callback_query", "business_connection", "business_message", "deleted_business_messages"])
+    await dp.start_polling(
+        bot,
+        allowed_updates=[
+            "message",
+            "callback_query",
+            "business_connection",
+            "business_message",
+            "edited_business_message",
+            "deleted_business_messages",
+        ],
+    )
 
 
 if __name__ == "__main__":

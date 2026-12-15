@@ -261,6 +261,18 @@ def init_db():
                 last_morning   TEXT DEFAULT '',
                 last_evening   TEXT DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS feature_settings (
+                user_id    INTEGER NOT NULL,
+                feature    TEXT NOT NULL,
+                data       TEXT DEFAULT '{}',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, feature)
+            );
+            CREATE TABLE IF NOT EXISTS ai_chain (
+                id         INTEGER PRIMARY KEY,
+                chain      TEXT DEFAULT '[]',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         # Миграции старых баз: добавляем колонки, если их ещё нет
@@ -657,6 +669,37 @@ def set_kawaii(user_id: int, value: bool):
             "REPLACE INTO user_settings (user_id, kawaii, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
             (user_id, int(value)),
         )
+
+
+def get_feature_settings(user_id: int, feature: str, defaults: dict | None = None) -> dict:
+    """Настройки отдельной фичи (trol / holiday / fullai / fullai_profile)."""
+    data = dict(defaults or {})
+    with db() as c:
+        row = c.execute(
+            "SELECT data FROM feature_settings WHERE user_id = ? AND feature = ?",
+            (user_id, feature),
+        ).fetchone()
+    if row and row["data"]:
+        try:
+            saved = json.loads(row["data"])
+            if isinstance(saved, dict):
+                data.update(saved)
+        except Exception:
+            pass
+    return data
+
+
+def save_feature_settings(user_id: int, feature: str, defaults: dict | None = None,
+                          **kw) -> dict:
+    data = get_feature_settings(user_id, feature, defaults)
+    data.update(kw)
+    with db() as c:
+        c.execute(
+            "REPLACE INTO feature_settings (user_id, feature, data, updated_at) "
+            "VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            (user_id, feature, json.dumps(data, ensure_ascii=False)),
+        )
+    return data
 
 
 def get_antimute(chat_id: int) -> bool:
@@ -2696,6 +2739,10 @@ HELP_TEXT = """🌟 *SAVEMOD BOT* 🌟
 🧠 *AI*
 `.gpt <вопрос>` — спросить ИИ
 `.ai` — живые проверки AI-провайдеров (кто сейчас отвечает)
+`.aimodels` — порядок моделей для всех AI-задач (`.aimodels set …`)
+`.trol ai <текст>` — ИИ-троллинг в ответ (ответом или текстом; `.trol` — настройки)
+`.holiday <праздник>` — поздравление (`.holiday | кому`, `.holiday` — настройки)
+`.fullai` — ИИ копирует твой стиль, отвечает и пишет первым (`.fullai` — настройки)
 
 🎨 *Форматирование* (ответ на сообщение)
 `.bold` `.italic` `.monospace` `.underline` `.leet`
@@ -2815,7 +2862,7 @@ FUNCTIONS_TEXT = """🧰 *Функционал*
 📊 *История:* `.history`
 🗑 *Удалённые:* `.deleted`
 ✏️ *Изменённые:* `.edits`
-🧠 *AI:* `.gpt`
+🧠 *AI:* `.gpt` `.ai` `.aimodels` `.trol ai` `.holiday` `.fullai`
 🕵️ *OSINT:* `.dox [@ник] [+номер]` — открытые профили с подтверждением,
    только по открытым данным, без баз утечек/номерных баз
 
@@ -3076,6 +3123,17 @@ async def on_business_message(message: Message):
                 resp = inst["response"] or DEFAULT_INSTANT_REPLY
                 resp = resp.replace("{name}", from_user.first_name or "")
                 await sender.send(resp, parse_mode=None)
+                replied = True
+        # fullai: ИИ отвечает в стиле владельца (копирует манеру общения)
+        if not replied and owner_id and message.chat.type == "private":
+            fcfg = get_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS)
+            if fcfg.get("enabled"):
+                try:
+                    answer, _err = await fullai_generate(owner_id, chat_id, mode="reply")
+                    if answer:
+                        await sender.send(answer, parse_mode=None)
+                except Exception as e:
+                    log.warning("fullai reply failed: %s", e)
 
 
 # ============================================================
@@ -3394,6 +3452,212 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 await sender.edit(status_msg.message_id, f"❌ ИИ недоступен.\n_{error}_")
             except TelegramAPIError:
                 await sender.send(f"❌ ИИ недоступен.\n_{error}_")
+        return
+
+    # ---------- AI MODEL ORDER (.aimodels) ----------
+    if cmd in ("aimodels", "models", "aiorder", "модели"):
+        sub = args[0].lower() if args else ""
+        if not args:
+            await sender.send(ai_chain_report())
+            return
+        known = {x["key"] for x in _ai_provider_all()}
+        if sub in ("best", "default", "reset", "сброс", "лучший"):
+            reset_ai_chain()
+            await sender.send("⭐ Порядок сброшен на лучший по умолчанию.\n\n" + ai_chain_report())
+            return
+        if sub in ("set", "задать"):
+            chain, err = parse_ai_chain(" ".join(args[1:]))
+            if not chain:
+                await sender.send(
+                    f"❌ {err}\n⚠️ Пример: `.aimodels set gemini:gemini-3.5-flash, groq, pollinations`"
+                )
+                return
+            save_ai_chain(chain)
+            await sender.send("✅ Порядок сохранён.\n\n" + ai_chain_report())
+            return
+        if sub in ("add", "добавить") and len(args) >= 2:
+            key, _, model = args[1].partition(":")
+            key = key.strip().lower()
+            if key not in known:
+                await sender.send(f"❌ Неизвестный провайдер. Доступно: {', '.join(sorted(known))}")
+                return
+            chain = get_ai_chain()
+            pos = len(chain)
+            if len(args) >= 3 and args[2].isdigit():
+                pos = max(0, min(len(chain), int(args[2]) - 1))
+            chain.insert(pos, {"provider": key, "model": model.strip()})
+            save_ai_chain(chain)
+            await sender.send("✅ Добавлено.\n\n" + ai_chain_report())
+            return
+        if sub in ("del", "delete", "rm", "удалить") and len(args) >= 2 and args[1].isdigit():
+            chain = get_ai_chain()
+            idx = int(args[1]) - 1
+            if idx < 0 or idx >= len(chain):
+                await sender.send("⚠️ Нет такой позиции в списке")
+                return
+            if len(chain) <= 1:
+                await sender.send("⚠️ Нельзя удалить последнюю модель")
+                return
+            chain.pop(idx)
+            save_ai_chain(chain)
+            await sender.send("✅ Удалено.\n\n" + ai_chain_report())
+            return
+        if sub in ("up", "down", "вверх", "вниз") and len(args) >= 2 and args[1].isdigit():
+            chain = get_ai_chain()
+            idx = int(args[1]) - 1
+            j = idx - 1 if sub in ("up", "вверх") else idx + 1
+            if idx < 0 or idx >= len(chain) or j < 0 or j >= len(chain):
+                await sender.send("⚠️ Нельзя сдвинуть")
+                return
+            chain[idx], chain[j] = chain[j], chain[idx]
+            save_ai_chain(chain)
+            await sender.send("✅ Сдвинуто.\n\n" + ai_chain_report())
+            return
+        await sender.send(
+            "⚠️ Используй `.aimodels` — посмотреть порядок, `.aimodels best` — сбросить, "
+            "`.aimodels set …` — задать свой."
+        )
+        return
+
+    # ---------- FULLAI (.fullai) ----------
+    if cmd in ("fullai", "фулл", "фуллай"):
+        cfg = get_feature_settings(user_id, "fullai", FULLAI_DEFAULTS)
+        sub = args[0].lower() if args else ""
+
+        def fullai_panel() -> str:
+            c2 = get_feature_settings(user_id, "fullai", FULLAI_DEFAULTS)
+            p2 = get_fullai_profile(user_id)
+            prof = (
+                f"есть (моих сообщений: {p2.get('count', 0)}, обновлён: {p2.get('at', '?')})"
+                if p2.get("text") else "нет — сделай `.fullai learn`"
+            )
+            chat_line = str(c2["chat_id"]) if int(c2.get("chat_id") or 0) else "последний активный ЛС"
+            return (
+                "🧬 *FULLAI — ИИ пишет как ты*\n"
+                + "-" * 28 + "\n"
+                f"Режим: {'включён ✅' if c2.get('enabled') else 'выключен ❌'}\n"
+                f"Копировать стиль: {'да' if c2.get('style') else 'нет'}\n"
+                f"Задавать вопросы о собеседнике: {'да' if c2.get('ask') else 'нет'}\n"
+                f"Эмодзи: {'да' if c2.get('emoji') else 'нет'}\n"
+                f"Шанс написать первым: {c2.get('chance', 0)}% раз в {c2.get('interval', 90)} мин\n"
+                f"Чат для «написать первым»: {chat_line}\n"
+                f"Профиль стиля: {prof}\n\n"
+                "⚙️ *Настройки:*\n"
+                "`.fullai on` / `.fullai off` — авто-ответы в твоём стиле в ЛС\n"
+                "`.fullai style on|off` — копировать твой стиль\n"
+                "`.fullai ask on|off` — можно спрашивать про собеседника\n"
+                "`.fullai emoji on|off` — эмодзи\n"
+                "`.fullai chance 30` — шанс написать первым (%)\n"
+                "`.fullai interval 90` — как часто можно писать первым (мин)\n"
+                "`.fullai chat <id|сброс>` — в какой чат писать первым\n"
+                "`.fullai learn` — заново изучить твои сообщения\n"
+                "`.fullai say [подсказка]` — написать первым прямо сейчас\n"
+                "`.fullai reply [подсказка]` — ответить в стиле (в бизнес-чате — на последнее сообщение)"
+            )
+
+        if not args:
+            await sender.send(fullai_panel())
+            return
+        bval = _bool_arg(sub)
+        if bval is not None:
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, enabled=bval)
+            await sender.send(
+                ("✅ FullAI включён. Отвечаю собеседникам в твоём стиле и могу писать первым."
+                 if bval else "❌ FullAI выключен.")
+                + "\n\n" + fullai_panel()
+            )
+            return
+        if sub in ("style", "стиль", "copy") and len(args) >= 2:
+            v = _bool_arg(args[1])
+            if v is None:
+                await sender.send("⚠️ `.fullai style on|off`")
+                return
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, style=v)
+            await sender.send(("✅" if v else "❌") + f" Копировать стиль: {'да' if v else 'нет'}\n\n" + fullai_panel())
+            return
+        if sub in ("ask", "вопросы", "спрашивать") and len(args) >= 2:
+            v = _bool_arg(args[1])
+            if v is None:
+                await sender.send("⚠️ `.fullai ask on|off`")
+                return
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, ask=v)
+            await sender.send(("✅" if v else "❌") + f" Вопросы о собеседнике: {'да' if v else 'нет'}\n\n" + fullai_panel())
+            return
+        if sub in ("emoji", "эмодзи") and len(args) >= 2:
+            v = _bool_arg(args[1])
+            if v is None:
+                await sender.send("⚠️ `.fullai emoji on|off`")
+                return
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, emoji=v)
+            await sender.send(("✅" if v else "❌") + f" Эмодзи: {'да' if v else 'нет'}\n\n" + fullai_panel())
+            return
+        if sub in ("chance", "шанс") and len(args) >= 2 and args[1].isdigit():
+            v = max(0, min(100, int(args[1])))
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, chance=v)
+            await sender.send(f"✅ Шанс написать первым: {v}%\n\n" + fullai_panel())
+            return
+        if sub in ("interval", "частота") and len(args) >= 2 and args[1].isdigit():
+            v = max(5, min(1440, int(args[1])))
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, interval=v)
+            await sender.send(f"✅ Интервал: раз в {v} мин\n\n" + fullai_panel())
+            return
+        if sub in ("chat", "чат") and len(args) >= 2:
+            v = args[1].lstrip("-")
+            if args[1].lower() in ("сброс", "reset", "off", "авто"):
+                save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, chat_id=0)
+                await sender.send("✅ Чат сброшен на последний активный ЛС\n\n" + fullai_panel())
+                return
+            if not v.isdigit():
+                await sender.send("⚠️ `.fullai chat <id|сброс>`")
+                return
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, chat_id=int(args[1]))
+            await sender.send(f"✅ Чат для «написать первым»: {args[1]}\n\n" + fullai_panel())
+            return
+        if sub in ("learn", "profile", "анализ", "изучить"):
+            st = await sender.send("🧬 *Изучаю твои сообщения…*")
+            prof, err = await build_fullai_profile(user_id, int(cfg.get("history") or 300))
+            if prof:
+                await sender.edit(st.message_id,
+                                   "✅ Профиль стиля обновлён.\n\n" + prof[:2500])
+            else:
+                await sender.edit(st.message_id, f"❌ Не получилось: {err}")
+            return
+        if sub in ("say", "first", "напиши") or sub in ("reply", "ответить", "ответ"):
+            mode = "first" if sub in ("say", "first", "напиши") else "reply"
+            hint = " ".join(args[1:]).strip()
+            conn_id = getattr(message, "business_connection_id", None)
+            if conn_id:
+                target_chat, target_conn = message.chat.id, conn_id
+            else:
+                target_chat = int(cfg.get("chat_id") or 0) or get_last_owner_chat(user_id)
+                target_conn = get_connection(user_id)
+            if not target_chat:
+                await sender.send("⚠️ Нет чата. Ответь в бизнес-чате или задай `.fullai chat <id>`")
+                return
+            st = await sender.send("🧬 *Пишу в твоём стиле…*")
+            answer, err = await fullai_generate(user_id, target_chat, mode=mode, hint=hint)
+            if not answer:
+                await sender.edit(st.message_id, f"❌ ИИ не ответил: {err}")
+                return
+            target_sender = sender if (conn_id and target_chat == message.chat.id) else Sender(target_chat, target_conn)
+            try:
+                await target_sender.send(answer, parse_mode=None)
+            except Exception as e:
+                await sender.edit(st.message_id, f"❌ Не удалось отправить: {str(e)[:150]}")
+                return
+            if conn_id and target_chat == message.chat.id:
+                # В бизнес-чате сообщение уже ушло; служебное сообщение убираем
+                try:
+                    await sender.delete(st.message_id)
+                except Exception:
+                    pass
+            else:
+                try:
+                    await sender.edit(st.message_id, f"✅ Отправлено в чат {target_chat}")
+                except Exception:
+                    pass
+            return
+        await sender.send("⚠️ Неизвестная подкоманда. Напиши `.fullai` — покажу настройки.")
         return
 
     # ---------- DOX ----------
@@ -5430,8 +5694,67 @@ async def process_command(message: Message, user_id: int, sender: Sender):
         return
 
     if cmd == "trol":
+        cfg = get_feature_settings(user_id, "trol", TROL_DEFAULTS)
+        sub = args[0].lower() if args else ""
+
+        def trol_panel() -> str:
+            c2 = get_feature_settings(user_id, "trol", TROL_DEFAULTS)
+            return (
+                "😈 *TROL — настройки ИИ-тролля*\n"
+                + "-" * 28 + "\n"
+                f"Жёсткость: {c2.get('harshness', 4)}/5\n"
+                f"Маты: {'разрешены' if c2.get('mat') else 'запрещены'}\n\n"
+                "`.trol ai <текст>` — ответить/обозвать в ответ (или ответом на сообщение)\n"
+                "`.trol <текст>` — печатать текст по словам\n"
+                "`.trol harshness 1-5` — жёсткость (1 мягко … 5 очень жёстко)\n"
+                "`.trol mat on|off` — с матами или без"
+            )
+
         if not args:
-            await sender.send("⚠️ `.trol <текст>`")
+            await sender.send(trol_panel())
+            return
+        if sub in ("harshness", "жесткость", "жёсткость", "level", "жёсткость") and len(args) >= 2 and args[1].isdigit():
+            v = max(1, min(5, int(args[1])))
+            save_feature_settings(user_id, "trol", TROL_DEFAULTS, harshness=v)
+            await sender.send(f"✅ Жёсткость: {v}/5\n\n" + trol_panel())
+            return
+        if sub in ("mat", "маты", "мат") and len(args) >= 2:
+            v = _bool_arg(args[1])
+            if v is None:
+                await sender.send("⚠️ `.trol mat on|off`")
+                return
+            save_feature_settings(user_id, "trol", TROL_DEFAULTS, mat=v)
+            await sender.send(f"✅ Маты: {'разрешены' if v else 'запрещены'}\n\n" + trol_panel())
+            return
+        if sub == "ai":
+            rest = " ".join(args[1:]).strip()
+            target_name = "собеседник"
+            target_text = ""
+            reply = message.reply_to_message
+            if reply:
+                ru = getattr(reply, "from_user", None)
+                if ru:
+                    target_name = ru.first_name or ru.username or str(ru.id)
+                target_text = reply.text or reply.caption or ""
+            if rest:
+                target_text = (target_text + " " + rest).strip()
+            if not target_text:
+                await sender.send("⚠️ Ответь на сообщение или напиши: `.trol ai <текст>`")
+                return
+            st = await sender.send("😈 *Придумываю ответку…*")
+            answer, err = await ai_trol_roast(
+                target_name, target_text, int(cfg.get("harshness", 4)), bool(cfg.get("mat", True))
+            )
+            if answer:
+                try:
+                    await sender.edit(st.message_id, answer, parse_mode=None)
+                except TelegramAPIError:
+                    await sender.send(answer, parse_mode=None)
+            else:
+                try:
+                    await sender.edit(st.message_id, f"❌ ИИ недоступен.\n{err}")
+                except TelegramAPIError:
+                    await sender.send(f"❌ ИИ недоступен.\n{err}")
             return
         words = " ".join(args).split()
         for i in range(len(words)):
@@ -5444,6 +5767,115 @@ async def process_command(message: Message, user_id: int, sender: Sender):
         for _ in range(3):
             await sender.send(f"{target.first_name}: {random.choice(TROLLS)}")
             await asyncio.sleep(0.3)
+        return
+
+    if cmd in ("holiday", "поздравление", "праздник"):
+        cfg = get_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS)
+        sub = args[0].lower() if args else ""
+
+        def holiday_panel() -> str:
+            c2 = get_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS)
+            return (
+                "🎉 *HOLIDAY — поздравления от ИИ*\n"
+                + "-" * 28 + "\n"
+                f"Тон: {c2.get('tone', 'тёплый')}\n"
+                f"Слов: ~{c2.get('words', 50)}\n"
+                f"Опечатки: {'да' if c2.get('typos') else 'нет'}\n"
+                f"Эмодзи: {'да' if c2.get('emoji') else 'нет'}\n\n"
+                "`.holiday <праздник>` — придумать поздравление\n"
+                "`.holiday <праздник> | кому` — указать получателя\n"
+                "`.holiday tone тёплый|смешной|официальный|романтичный|дружеский|торжественный`\n"
+                "`.holiday words 60` — примерно слов (10–400)\n"
+                "`.holiday typos on|off` — добавить опечатки\n"
+                "`.holiday emoji on|off` — эмодзи"
+            )
+
+        if not args or sub in ("set", "настройки", "settings"):
+            if sub in ("set", "настройки", "settings") and len(args) >= 3:
+                key = args[1].lower()
+                val = " ".join(args[2:])
+                if key in ("tone", "тон"):
+                    if val.lower() not in HOLIDAY_TONES:
+                        await sender.send("⚠️ Тон: " + ", ".join(HOLIDAY_TONES))
+                        return
+                    save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, tone=val.lower())
+                elif key in ("words", "слов", "слова"):
+                    if not val.isdigit():
+                        await sender.send("⚠️ `.holiday words 60`")
+                        return
+                    save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS,
+                                          words=max(10, min(400, int(val))))
+                elif key in ("typos", "опечатки"):
+                    v = _bool_arg(val)
+                    if v is None:
+                        await sender.send("⚠️ `.holiday typos on|off`")
+                        return
+                    save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, typos=v)
+                elif key in ("emoji", "эмодзи"):
+                    v = _bool_arg(val)
+                    if v is None:
+                        await sender.send("⚠️ `.holiday emoji on|off`")
+                        return
+                    save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, emoji=v)
+                else:
+                    await sender.send("⚠️ Неизвестная настройка. Напиши `.holiday`")
+                    return
+                await sender.send("✅ Сохранено.\n\n" + holiday_panel())
+                return
+            await sender.send(holiday_panel())
+            return
+        if sub in ("tone", "тон") and len(args) >= 2:
+            val = " ".join(args[1:]).lower()
+            if val not in HOLIDAY_TONES:
+                await sender.send("⚠️ Тон: " + ", ".join(HOLIDAY_TONES))
+                return
+            save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, tone=val)
+            await sender.send(f"✅ Тон: {val}\n\n" + holiday_panel())
+            return
+        if sub in ("words", "слов", "слова") and len(args) >= 2 and args[1].isdigit():
+            v = max(10, min(400, int(args[1])))
+            save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, words=v)
+            await sender.send(f"✅ Слов: ~{v}\n\n" + holiday_panel())
+            return
+        if sub in ("typos", "опечатки") and len(args) >= 2:
+            v = _bool_arg(args[1])
+            if v is None:
+                await sender.send("⚠️ `.holiday typos on|off`")
+                return
+            save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, typos=v)
+            await sender.send(f"✅ Опечатки: {'да' if v else 'нет'}\n\n" + holiday_panel())
+            return
+        if sub in ("emoji", "эмодзи") and len(args) >= 2:
+            v = _bool_arg(args[1])
+            if v is None:
+                await sender.send("⚠️ `.holiday emoji on|off`")
+                return
+            save_feature_settings(user_id, "holiday", HOLIDAY_DEFAULTS, emoji=v)
+            await sender.send(f"✅ Эмодзи: {'да' if v else 'нет'}\n\n" + holiday_panel())
+            return
+        raw_args = " ".join(args).strip()
+        if "|" in raw_args:
+            holiday, recipient = [x.strip() for x in raw_args.split("|", 1)]
+        else:
+            holiday, recipient = raw_args, ""
+        if not holiday:
+            await sender.send("⚠️ `.holiday <праздник> | кому`")
+            return
+        st = await sender.send("🎉 *Придумываю поздравление…*")
+        answer, err = await ai_holiday_greeting(
+            holiday, recipient, str(cfg.get("tone", "тёплый")),
+            int(cfg.get("words", 50)), bool(cfg.get("typos")), bool(cfg.get("emoji", True))
+        )
+        if answer:
+            try:
+                await sender.edit(st.message_id, answer, parse_mode=None)
+            except TelegramAPIError:
+                await sender.send(answer, parse_mode=None)
+        else:
+            try:
+                await sender.edit(st.message_id, f"❌ ИИ недоступен.\n{err}")
+            except TelegramAPIError:
+                await sender.send(f"❌ ИИ недоступен.\n{err}")
         return
 
     if cmd == "compliment":
@@ -5561,40 +5993,41 @@ def _env_keys(*names: str) -> list[str]:
 
 def _provider(name: str, base_env: str, base_default: str,
               key_names: tuple[str, ...], models_env: tuple[str, ...] = (),
-              prefer_free: bool = False) -> dict:
+              prefer_free: bool = False, key: str = "") -> dict:
     base = (os.getenv(base_env, base_default) or "").strip().rstrip("/")
     models: list[str] = []
     for env_name in models_env:
         models = _split_env(*models, os.getenv(env_name, ""))
-    return {"name": name, "base": base, "keys": _env_keys(*key_names),
-            "models": models, "prefer_free": prefer_free}
+    return {"key": key or name.lower(), "name": name, "base": base,
+            "keys": _env_keys(*key_names), "models": models,
+            "prefer_free": prefer_free}
 
 
 OPENAI_COMPAT_PROVIDERS = [
     _provider("Groq", "GROQ_BASE_URL", "https://api.groq.com/openai/v1",
               ("GROQ_API_KEY", "GROQ_API_KEY_2"),
-              ("GROQ_MODEL", "GROQ_MODEL_FALLBACK")),
+              ("GROQ_MODEL", "GROQ_MODEL_FALLBACK"), key="groq"),
     _provider("TokenRouter (DeepSeek/GLM)", "TOKENROUTER_BASE_URL",
               "https://api.tokenrouter.com/v1", ("TOKENROUTER_API_KEY",),
-              ("TOKENROUTER_MODELS",)),
+              ("TOKENROUTER_MODELS",), key="tokenrouter"),
     _provider("OpenRouter", "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1",
               ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_2"),
-              ("OPENROUTER_MODEL", "OPENROUTER_MODEL_FALLBACK")),
+              ("OPENROUTER_MODEL", "OPENROUTER_MODEL_FALLBACK"), key="openrouter"),
     _provider("Requesty", "REQUESTY_BASE_URL", "https://router.requesty.ai/v1",
-              ("REQUESTY_API_KEY",), ("REQUESTY_MODEL",)),
+              ("REQUESTY_API_KEY",), ("REQUESTY_MODEL",), key="requesty"),
     _provider("SambaNova", "SAMBANOVA_BASE_URL", "https://api.sambanova.ai/v1",
-              ("SAMBANOVA_API_KEY",), ("SAMBANOVA_MODEL",)),
+              ("SAMBANOVA_API_KEY",), ("SAMBANOVA_MODEL",), key="sambanova"),
     _provider("ElisArt (DeepSeek)", "ELISART_BASE_URL", "https://api.elisart.ru/v1",
-              ("ELISART_API_KEY",), ("ELISART_MODEL",)),
+              ("ELISART_API_KEY",), ("ELISART_MODEL",), key="elisart"),
     _provider("InferX", "INFERX_BASE_URL", "", ("INFERX_API_KEY",),
-              ("INFERX_MODEL",)),
+              ("INFERX_MODEL",), key="inferx"),
     _provider("Cohara", "COHARA_BASE_URL", "", ("COHARA_API_KEY",),
-              ("COHARA_MODEL",)),
+              ("COHARA_MODEL",), key="cohara"),
     _provider("TokenHarbor", "TOKENHARBOR_BASE_URL", "https://tokenharbor.ai/v1",
               ("TOKENHARBOR_API_KEY",), ("TOKENHARBOR_MODEL",),
-              prefer_free=True),
+              prefer_free=True, key="tokenharbor"),
     _provider("Свой OpenAI-совместимый", "AI_BASE_URL", "", ("AI_API_KEY",),
-              ("AI_MODEL",)),
+              ("AI_MODEL",), key="custom"),
 ]
 
 # Не-чат модели, которые не надо перебирать при авто-обнаружении
@@ -5682,20 +6115,24 @@ async def _chat_once(base: str, key: str, model: str,
 
 
 async def _openai_compat(provider: dict, query: str,
-                         max_models: int = 6) -> tuple[str | None, str]:
+                         max_models: int = 6,
+                         only_model: str | None = None) -> tuple[str | None, str]:
     """Запрос к OpenAI-совместимому API: перебирает ключи и модели."""
     base = provider.get("base", "")
     keys = provider.get("keys") or []
     if not keys or not base.startswith("http"):
         return None, ""
-    models = list(provider.get("models") or [])
-    if not models:
-        models = await _discover_models(base, keys[0])
+    if only_model:
+        models = [only_model]
+    else:
+        models = list(provider.get("models") or [])
         if not models:
-            return None, f"{provider['name']}: нет доступных моделей"
-    if provider.get("prefer_free"):
-        # Сначала бесплатные модели (:free / -free): у роутеров они бесплатны
-        models.sort(key=lambda m: 0 if "free" in m.lower() else 1)
+            models = await _discover_models(base, keys[0])
+            if not models:
+                return None, f"{provider['name']}: нет доступных моделей"
+        if provider.get("prefer_free"):
+            # Сначала бесплатные модели (:free / -free): у роутеров они бесплатны
+            models.sort(key=lambda m: 0 if "free" in m.lower() else 1)
     errors: list[str] = []
     for key in keys:
         for model in models[:max_models]:
@@ -5739,7 +6176,7 @@ async def _pollinations(query: str) -> tuple[str | None, str]:
     return None, "Pollinations: лимит исчерпан, попробуй позже"
 
 
-async def _gemini(query: str) -> tuple[str | None, str]:
+async def _gemini(query: str, only_model: str | None = None) -> tuple[str | None, str]:
     """Google Gemini — если доступен из региона. Перебирает ключи и модели."""
     if not GEMINI_KEYS:
         return None, ""
@@ -5748,9 +6185,10 @@ async def _gemini(query: str) -> tuple[str | None, str]:
         "contents": [{"parts": [{"text": f"{AI_SYSTEM}\n\nВопрос: {query}"}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800, "topP": 0.95},
     }
+    models = [only_model] if only_model else GEMINI_MODELS
     for api_key in GEMINI_KEYS:
         for api_version in ("v1", "v1beta"):
-            for model in GEMINI_MODELS:
+            for model in models:
                 url = (
                 f"https://generativelanguage.googleapis.com/{api_version}/models/"
                 f"{model}:generateContent?key={api_key}"
@@ -5787,50 +6225,162 @@ async def _gemini(query: str) -> tuple[str | None, str]:
     return None, last_error
 
 
-async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, str]:
-    """Возвращает (ответ, ошибка). Идёт по провайдерам, пока один не ответит.
-    Обычный порядок: OpenAI-совместимые -> Pollinations -> Gemini.
-    prefer_quality=True — сначала Gemini (лучше держит язык/формат)."""
-    errors = []
+# ============================================================
+# AI CHAIN — настраиваемый порядок моделей для всех AI-задач
+# ============================================================
 
-    if prefer_quality and GEMINI_API_KEY:
-        answer, err = await _gemini(query)
-        if answer:
-            return answer, ""
-        if err:
-            errors.append(err)
+def _ai_provider_all() -> list[dict]:
+    """Все провайдеры с ключами (ключи = provider.key)."""
+    return [{"key": "gemini", "name": "Google Gemini"}] + [
+        {"key": p["key"], "name": p["name"]} for p in OPENAI_COMPAT_PROVIDERS
+    ] + [{"key": "pollinations", "name": "Pollinations.ai (без ключа)"}]
 
-    for provider in OPENAI_COMPAT_PROVIDERS:
-        if not provider["keys"]:
+
+def ai_provider_by_key(key: str) -> dict | None:
+    for p in OPENAI_COMPAT_PROVIDERS:
+        if p["key"] == key:
+            return p
+    return None
+
+
+def ai_provider_available(key: str) -> bool:
+    if key == "gemini":
+        return bool(GEMINI_KEYS)
+    if key == "pollinations":
+        return True
+    p = ai_provider_by_key(key)
+    return bool(p and p["keys"] and (p["base"] or "").startswith("http"))
+
+
+def default_ai_chain() -> list[dict]:
+    """Лучший порядок по умолчанию: Gemini (лучше всех держит русский),
+    затем OpenAI-совместимые с ключами, в конце Pollinations (без ключа)."""
+    chain: list[dict] = []
+    if GEMINI_KEYS:
+        for m in GEMINI_MODELS:
+            chain.append({"provider": "gemini", "model": m})
+    for p in OPENAI_COMPAT_PROVIDERS:
+        if not p["keys"] or not (p["base"] or "").startswith("http"):
             continue
-        answer, err = await _openai_compat(provider, query)
+        models = list(p.get("models") or [])
+        if models:
+            for m in models:
+                chain.append({"provider": p["key"], "model": m})
+        else:
+            chain.append({"provider": p["key"], "model": ""})
+    chain.append({"provider": "pollinations", "model": "openai"})
+    return chain
+
+
+def get_ai_chain() -> list[dict]:
+    """Текущий порядок: сохранённый пользователем или лучший по умолчанию."""
+    with db() as c:
+        row = c.execute("SELECT chain FROM ai_chain WHERE id = 1").fetchone()
+    if row and row["chain"]:
+        try:
+            data = json.loads(row["chain"])
+            if isinstance(data, list):
+                valid = [
+                    {"provider": str(x.get("provider", "")).strip(),
+                     "model": str(x.get("model", "") or "").strip()}
+                    for x in data
+                    if isinstance(x, dict) and str(x.get("provider", "")).strip()
+                ]
+                if valid:
+                    return valid
+        except Exception:
+            pass
+    return default_ai_chain()
+
+
+def save_ai_chain(chain: list[dict]):
+    with db() as c:
+        c.execute(
+            "REPLACE INTO ai_chain (id, chain, updated_at) VALUES (1, ?, CURRENT_TIMESTAMP)",
+            (json.dumps(chain, ensure_ascii=False),),
+        )
+
+
+def reset_ai_chain():
+    with db() as c:
+        c.execute("DELETE FROM ai_chain WHERE id = 1")
+
+
+def parse_ai_chain(text: str) -> tuple[list[dict], str]:
+    """Разбор строки вида `gemini:gemini-3.5-flash, groq, pollinations`.
+    Возвращает (цепочка, ошибка)."""
+    parts = [p for p in re.split(r"[,\s]+", (text or "").strip()) if p]
+    if not parts:
+        return [], "пустой список"
+    known = {x["key"] for x in _ai_provider_all()}
+    chain: list[dict] = []
+    for part in parts:
+        if ":" in part:
+            key, model = part.split(":", 1)
+        else:
+            key, model = part, ""
+        key = key.strip().lower()
+        model = model.strip()
+        if key not in known:
+            return [], f"неизвестный провайдер «{key}» (доступно: {', '.join(sorted(known))})"
+        chain.append({"provider": key, "model": model})
+    return chain, ""
+
+
+def ai_chain_entry_text(step: dict) -> str:
+    key = step.get("provider", "")
+    model = step.get("model") or ""
+    return f"{key}:{model}" if model else key
+
+
+def ai_chain_report() -> str:
+    chain = get_ai_chain()
+    lines = ["🧠 *ПОРЯДОК МОДЕЛЕЙ ДЛЯ ВСЕХ AI-ЗАДАЧ*", "-" * 28]
+    for i, step in enumerate(chain, 1):
+        key = step.get("provider", "")
+        model = step.get("model") or "авто"
+        ok = "✅" if ai_provider_available(key) else "⚪"
+        lines.append(f"{i}. {ok} `{key}` · `{model}`")
+    lines += [
+        "",
+        "⚙️ `.aimodels set gemini:gemini-3.5-flash, groq, pollinations` — задать свой порядок",
+        "🧹 `.aimodels add groq:llama-3.3-70b-versatile 2` — вставить позицию 2",
+        "⬆️⬇️ `.aimodels up 2` / `.aimodels down 1` — сдвинуть",
+        "🗑 `.aimodels del 2` — убрать",
+        "⭐ `.aimodels best` — вернуть лучший порядок по умолчанию",
+        "Провайдеры: " + ", ".join(f"{x['key']}" for x in _ai_provider_all()),
+        "⚪ = нет ключа/адреса, сейчас пропускается",
+    ]
+    return "\n".join(lines)
+
+
+async def _ai_chain_step(step: dict, query: str) -> tuple[str | None, str]:
+    key = (step.get("provider") or "").strip()
+    model = (step.get("model") or "").strip()
+    if key == "gemini":
+        return await _gemini(query, only_model=model or None)
+    if key == "pollinations":
+        return await _pollinations(query)
+    p = ai_provider_by_key(key)
+    if not p:
+        return None, f"неизвестный провайдер {key}"
+    return await _openai_compat(p, query, only_model=model or None)
+
+
+async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, str]:
+    """Возвращает (ответ, ошибка). Идёт по настроенному порядку моделей
+    (.aimodels), пока одна не ответит. Порядок один для всех AI-задач."""
+    del prefer_quality  # порядок теперь задаёт цепочка .aimodels
+    errors: list[str] = []
+    for step in get_ai_chain():
+        key = (step.get("provider") or "").strip()
+        if not key or not ai_provider_available(key):
+            continue
+        answer, err = await _ai_chain_step(step, query)
         if answer:
             return answer, ""
         if err:
-            errors.append(err)
-
-    if not prefer_quality:
-        # Бесплатный без ключа — работает в любом регионе
-        answer, err = await _pollinations(query)
-        if answer:
-            return answer, ""
-        if err:
-            errors.append(err)
-
-    if GEMINI_API_KEY and not prefer_quality:
-        answer, err = await _gemini(query)
-        if answer:
-            return answer, ""
-        if err:
-            errors.append(err)
-
-    if prefer_quality:
-        answer, err = await _pollinations(query)
-        if answer:
-            return answer, ""
-        if err:
-            errors.append(err)
-
+            errors.append(f"{key}: {err}")
     return None, "; ".join(errors[:3]) or "Все AI-провайдеры недоступны"
 
 
@@ -5918,6 +6468,237 @@ async def ai_ask_ru(query: str, prefer_quality: bool = True) -> tuple[str | None
     if answer or answer2:
         return None, "Модель отвечает не по-русски"
     return None, err2 or err or "Все AI-провайдеры недоступны"
+
+
+# ============================================================
+# FEATURES НА НЕЙРОСЕТИ: .trol ai / .holiday / .fullai
+# ============================================================
+
+TROL_DEFAULTS = {"harshness": 4, "mat": True}
+HOLIDAY_DEFAULTS = {"tone": "тёплый", "words": 50, "typos": False, "emoji": True}
+HOLIDAY_TONES = ("тёплый", "смешной", "официальный", "романтичный", "дружеский", "торжественный")
+FULLAI_DEFAULTS = {
+    "enabled": False,
+    "ask": True,
+    "style": True,
+    "emoji": True,
+    "chance": 30,
+    "interval": 90,
+    "chat_id": 0,
+    "history": 300,
+    "last_proactive": "",
+}
+
+
+def _bool_arg(value: str) -> bool | None:
+    v = (value or "").strip().lower()
+    if v in ("on", "1", "да", "вкл", "true", "yes", "включить"):
+        return True
+    if v in ("off", "0", "нет", "выкл", "false", "no", "выключить"):
+        return False
+    return None
+
+
+async def ai_trol_roast(target_name: str, target_text: str,
+                        harshness: int, mat: bool) -> tuple[str | None, str]:
+    """ИИ-троллинг: жёстко унизить собеседника в ответ на его слова."""
+    harshness = max(1, min(5, int(harshness)))
+    level = {
+        1: "мягко, с иронией и лёгкой подколкой",
+        2: "колко, с сарказмом, но без грубости",
+        3: "довольно жёстко и обидно",
+        4: "очень жёстко, беспощадно, без пощады",
+        5: "максимально жёстко, сокрушительно, как последний тролль в чате",
+    }[harshness]
+    mat_rule = (
+        "Маты и грубые ругательства разрешены и уместны."
+        if mat else
+        "БЕЗ матов и грубых ругательств — только едкая ирония, сарказм и унижение словами."
+    )
+    query = (
+        "Ты — дерзкий тролль в интернет-переписке. Собеседник тебя задел или обозвал — "
+        "унизь и обзови его в ответ.\n"
+        f"Уровень жёсткости: {harshness}/5 — {level}.\n"
+        f"{mat_rule}\n"
+        f"Собеседник: {target_name or 'собеседник'}.\n"
+        f"Его сообщение: «{(target_text or '')[:600]}»\n\n"
+        "Напиши одну короткую убийственную ответку (1–2 предложения). "
+        "Только текст ответки, без пояснений и без кавычек. На русском языке."
+    )
+    return await ai_ask(query)
+
+
+async def ai_holiday_greeting(holiday: str, recipient: str, tone: str,
+                              words: int, typos: bool,
+                              emoji: bool) -> tuple[str | None, str]:
+    """ИИ придумывает поздравление под праздник и настройки."""
+    words = max(10, min(400, int(words)))
+    typo_rule = (
+        "Сделай 2–4 естественные опечатки и пропущенные запятые, "
+        "как будто человек быстро писал с телефона."
+        if typos else
+        "Пиши без опечаток и грамматически правильно."
+    )
+    emoji_rule = "Добавь уместные эмодзи." if emoji else "Без эмодзи."
+    query = (
+        f"Придумай поздравление с событием: «{holiday}».\n"
+        f"Кому: {recipient or 'другу'}.\n"
+        f"Тон: {tone}.\n"
+        f"Объём: примерно {words} слов.\n"
+        f"{emoji_rule}\n{typo_rule}\n"
+        "Верни только текст поздравления, без пояснений. На русском языке."
+    )
+    return await ai_ask(query)
+
+
+# --- fullai: анализ стиля владельца и общение как он ---
+
+def get_owner_history(owner_id: int, limit: int = 300) -> list[dict]:
+    """Сообщения, написанные самим владельцем (во всех чатах)."""
+    with db() as c:
+        rows = c.execute(
+            "SELECT chat_id, text, created_at FROM chat_history "
+            "WHERE sender_id = ? AND deleted = 0 AND text NOT LIKE '.%' "
+            "ORDER BY id DESC LIMIT ?",
+            (owner_id, limit),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+
+def get_last_owner_chat(owner_id: int) -> int | None:
+    """Последний ЛС-чат владельца в бизнес-истории (chat_id > 0)."""
+    with db() as c:
+        row = c.execute(
+            "SELECT chat_id FROM chat_history WHERE owner_id = ? AND chat_id > 0 "
+            "ORDER BY id DESC LIMIT 1",
+            (owner_id,),
+        ).fetchone()
+        return row["chat_id"] if row else None
+
+
+def get_fullai_profile(owner_id: int) -> dict:
+    return get_feature_settings(owner_id, "fullai_profile",
+                                {"text": "", "at": "", "count": 0})
+
+
+async def build_fullai_profile(owner_id: int,
+                               limit: int = 300) -> tuple[str | None, str]:
+    """ИИ анализирует сообщения владельца и описывает его стиль письма."""
+    msgs = get_owner_history(owner_id, max(10, min(2000, int(limit))))
+    texts = [str(m.get("text") or "").strip() for m in msgs]
+    texts = [t for t in texts if t]
+    if len(texts) < 3:
+        return None, "Мало твоих сообщений в истории (нужно хотя бы 3)"
+    sample = "\n".join(f"- {t[:250]}" for t in texts[-limit:])
+    query = (
+        "Проанализируй сообщения одного человека в Telegram и опиши его стиль письма.\n"
+        "Укажи: тон и настроение, длину сообщений, лексику и сленг, "
+        "характерные словечки и фразы, пунктуацию, использование эмодзи, "
+        "как он шутит, как задаёт вопросы, как начинает и заканчивает диалог.\n"
+        "Напиши кратко и конкретно, чтобы другой человек смог писать точно так же.\n\n"
+        f"Сообщения:\n{sample}"
+    )
+    answer, err = await ai_ask(query)
+    if not answer:
+        return None, err
+    profile = answer.strip()[:4000]
+    save_feature_settings(owner_id, "fullai_profile", None,
+                          text=profile,
+                          at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                          count=len(texts))
+    return profile, ""
+
+
+async def fullai_generate(owner_id: int, chat_id: int, mode: str = "reply",
+                          hint: str = "") -> tuple[str | None, str]:
+    """Сгенерировать сообщение от первого лица в стиле владельца.
+    mode: reply — ответить на последнее входящее, first — написать первым."""
+    cfg = get_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS)
+    profile = get_fullai_profile(owner_id)
+    style_text = profile.get("text") or ""
+    if cfg.get("style") and not style_text:
+        built, _err = await build_fullai_profile(owner_id, int(cfg.get("history") or 300))
+        if built:
+            style_text = built
+    rows = get_history_messages(chat_id, 16) if chat_id else []
+    lines = []
+    for r in rows:
+        who = "Я" if r.get("sender_id") == owner_id else (r.get("sender_name") or "Собеседник")
+        lines.append(f"{who}: {str(r.get('text') or '')[:300]}")
+    dialogue = "\n".join(lines) or "(переписки пока нет)"
+    ask_rule = (
+        "Ты можешь и умеешь задавать собеседнику встречный вопрос о нём самом "
+        "(как дела, что нового, как прошёл день и т.п.)."
+        if cfg.get("ask") else
+        "Не задавай встречных вопросов."
+    )
+    emoji_rule = "Эмодзи используй только если это в твоём стиле." if cfg.get("emoji") else "Не используй эмодзи."
+    style_block = (
+        f"Твой стиль письма (копируй его точно):\n{style_text[:3000]}\n\n"
+        if cfg.get("style") and style_text else
+        "Пиши просторечно и естественно, как живой человек в Telegram.\n\n"
+    )
+    if mode == "first":
+        task = (
+            "Начни разговор первым — напиши короткое живое сообщение собеседнику. "
+            "Не упоминай, что ты ИИ или бот."
+        )
+    else:
+        task = (
+            "Ответь на последнее сообщение собеседника так, как ответил бы ты сам. "
+            "Не упоминай, что ты ИИ или бот."
+        )
+    if hint:
+        task += f" Подсказка по смыслу: {hint}."
+    query = (
+        "Ты — реальный человек и переписываешься в Telegram от первого лица как владелец аккаунта. "
+        "Не раскрывай, что это ИИ.\n"
+        f"{task}\n{ask_rule}\n{emoji_rule}\n"
+        "Пиши коротко, как в мессенджере. Только текст сообщения, без пояснений и кавычек. "
+        "На русском языке.\n\n"
+        f"{style_block}"
+        f"Переписка с собеседником (последние сообщения):\n{dialogue}"
+    )
+    return await ai_ask(query)
+
+
+async def fullai_tick():
+    """Фоновый цикл: иногда писать первым в стиле владельца."""
+    with db() as c:
+        rows = c.execute(
+            "SELECT user_id FROM feature_settings WHERE feature = 'fullai'"
+        ).fetchall()
+    now = datetime.now()
+    for row in rows:
+        owner_id = row["user_id"]
+        cfg = get_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS)
+        if not cfg.get("enabled"):
+            continue
+        interval = max(5, int(cfg.get("interval") or 90)) * 60
+        last_at = str(cfg.get("last_proactive") or "")
+        if last_at:
+            try:
+                if (now - datetime.fromisoformat(last_at)).total_seconds() < interval:
+                    continue
+            except Exception:
+                pass
+        if random.randint(1, 100) > max(0, min(100, int(cfg.get("chance") or 0))):
+            continue
+        chat_id = int(cfg.get("chat_id") or 0) or get_last_owner_chat(owner_id)
+        if not chat_id or chat_id < 0:
+            continue
+        conn_id = get_connection(owner_id)
+        if not conn_id:
+            continue
+        try:
+            answer, _err = await fullai_generate(owner_id, chat_id, mode="first")
+            if answer:
+                await Sender(chat_id, conn_id).send(answer, parse_mode=None)
+                save_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS,
+                                      last_proactive=now.isoformat(timespec="seconds"))
+                log.info("fullai: написал первым owner=%s chat=%s", owner_id, chat_id)
+        except Exception as e:
+            log.warning("fullai tick failed: %s", e)
 
 
 # Совместимость со старыми вызовами/тестами
@@ -6261,6 +7042,17 @@ async def reminders_loop():
             log.warning("Ошибка в цикле напоминаний: %s", e)
         await asyncio.sleep(20)
 
+async def fullai_loop():
+    """FullAI: периодически проверяет, не пора ли написать первым."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await fullai_tick()
+        except Exception as e:
+            log.warning("Ошибка в цикле fullai: %s", e)
+        await asyncio.sleep(60)
+
+
 async def schedule_loop():
     await asyncio.sleep(10)
     while True:
@@ -6334,6 +7126,7 @@ async def main():
 
     asyncio.create_task(reminders_loop())
     asyncio.create_task(schedule_loop())
+    asyncio.create_task(fullai_loop())
     # --- Render: веб-сервер для health-check + автопингер ---
     port = int(os.getenv("PORT", "10000"))
     from aiohttp import web

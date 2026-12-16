@@ -13,7 +13,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from io import BytesIO
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -29,7 +29,7 @@ from aiogram.types import (
 )
 from aiogram.types import BusinessMessagesDeleted
 from dotenv import load_dotenv
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 import neondb
 
@@ -1116,6 +1116,14 @@ class Sender:
 
     async def photo(self, photo, caption: str | None = None):
         return await bot.send_photo(self.chat_id, photo=photo, caption=caption, **self._bc({}))
+
+    async def document(self, data: bytes, filename: str, caption: str | None = None):
+        from aiogram.types import BufferedInputFile
+        file = BufferedInputFile(data, filename=filename)
+        kw = {}
+        if caption:
+            kw["caption"] = caption
+        return await bot.send_document(self.chat_id, file, **self._bc(kw))
 
     async def delete(self, message_id: int):
         try:
@@ -2743,6 +2751,7 @@ HELP_TEXT = """🌟 *SAVEMOD BOT* 🌟
 `.trol ai <текст>` — ИИ-троллинг в ответ (ответом или текстом; `.trol` — настройки)
 `.holiday <праздник>` — поздравление (`.holiday | кому`, `.holiday` — настройки)
 `.fullai` — ИИ копирует твой стиль, отвечает и пишет первым (`.fullai` — настройки)
+`.презентация <тема>` — презентация от ИИ (`.презентация настройка` — слайды, картинки, формат)
 
 🎨 *Форматирование* (ответ на сообщение)
 `.bold` `.italic` `.monospace` `.underline` `.leet`
@@ -2862,7 +2871,7 @@ FUNCTIONS_TEXT = """🧰 *Функционал*
 📊 *История:* `.history`
 🗑 *Удалённые:* `.deleted`
 ✏️ *Изменённые:* `.edits`
-🧠 *AI:* `.gpt` `.ai` `.aimodels` `.trol ai` `.holiday` `.fullai`
+🧠 *AI:* `.gpt` `.ai` `.aimodels` `.trol ai` `.holiday` `.fullai` `.презентация`
 🕵️ *OSINT:* `.dox [@ник] [+номер]` — открытые профили с подтверждением,
    только по открытым данным, без баз утечек/номерных баз
 
@@ -3124,10 +3133,24 @@ async def on_business_message(message: Message):
                 resp = resp.replace("{name}", from_user.first_name or "")
                 await sender.send(resp, parse_mode=None)
                 replied = True
-        # fullai: ИИ отвечает в стиле владельца (копирует манеру общения)
+        # fullai / troll-диалог: ИИ отвечает в стиле владельца или сам троллит
         if not replied and owner_id and message.chat.type == "private":
+            tcfg = get_feature_settings(owner_id, "trol", TROL_DEFAULTS)
             fcfg = get_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS)
-            if fcfg.get("enabled"):
+            tchance = max(0, min(100, int(tcfg.get("chance", 100))))
+            trol_hit = bool(tcfg.get("enabled")) and random.randint(1, 100) <= tchance
+            if trol_hit:
+                try:
+                    answer, _err = await ai_trol_dialog(
+                        owner_id, chat_id, int(tcfg.get("harshness", 4)),
+                        bool(tcfg.get("mat", True)),
+                        target_name=from_user.first_name or from_user.username or str(from_user.id),
+                    )
+                    if answer:
+                        await sender.send(answer, parse_mode=None)
+                except Exception as e:
+                    log.warning("trol dialog reply failed: %s", e)
+            elif fcfg.get("enabled"):
                 try:
                     answer, _err = await fullai_generate(owner_id, chat_id, mode="reply")
                     if answer:
@@ -3537,7 +3560,9 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 + "-" * 28 + "\n"
                 f"Режим: {'включён ✅' if c2.get('enabled') else 'выключен ❌'}\n"
                 f"Копировать стиль: {'да' if c2.get('style') else 'нет'}\n"
-                f"Задавать вопросы о собеседнике: {'да' if c2.get('ask') else 'нет'}\n"
+                f"Задавать вопросы о собеседнике: {'да' if c2.get('ask') else 'нет'} (в {c2.get('ask_chance', 40)}% ответов)\n"
+                f"Замены/запреты слов: {len(c2.get('replacements') or [])} правил\n"
+                f"Свои варианты вопросов: {len(c2.get('questions') or [])}\n"
                 f"Эмодзи: {'да' if c2.get('emoji') else 'нет'}\n"
                 f"Шанс написать первым: {c2.get('chance', 0)}% раз в {c2.get('interval', 90)} мин\n"
                 f"Чат для «написать первым»: {chat_line}\n"
@@ -3546,6 +3571,9 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 "`.fullai on` / `.fullai off` — авто-ответы в твоём стиле в ЛС\n"
                 "`.fullai style on|off` — копировать твой стиль\n"
                 "`.fullai ask on|off` — можно спрашивать про собеседника\n"
+                "`.fullai askchance 40` — как часто задавать вопросы (% ответов)\n"
+                "`.fullai replace add чё=чо` — замены и запрещённые слова (`replace` — список)\n"
+                "`.fullai question add <вопрос>` — варианты вопросов (`question` — список)\n"
                 "`.fullai emoji on|off` — эмодзи\n"
                 "`.fullai chance 30` — шанс написать первым (%)\n"
                 "`.fullai interval 90` — как часто можно писать первым (мин)\n"
@@ -3582,6 +3610,117 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 return
             save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, ask=v)
             await sender.send(("✅" if v else "❌") + f" Вопросы о собеседнике: {'да' if v else 'нет'}\n\n" + fullai_panel())
+            return
+        if sub in ("askchance", "askfreq", "частотавопросов", "вопросычастота") and len(args) >= 2 and args[1].isdigit():
+            v = max(0, min(100, int(args[1])))
+            save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, ask_chance=v)
+            await sender.send(f"✅ Как часто задавать вопросы: {v}% ответов\n\n" + fullai_panel())
+            return
+        if sub in ("replace", "repl", "replacements", "replacement", "замена", "замены", "запрет"):
+            rest = args[1:]
+            act = rest[0].lower() if rest else ""
+            rules = [list(x) for x in (cfg.get("replacements") or []) if isinstance(x, (list, tuple)) and x]
+            if not act or act in ("list", "список", "показать", "show"):
+                lines = ["🔁 *Запрещённые слова и замены:*"]
+                if rules:
+                    for i, r in enumerate(rules, 1):
+                        src_r = r[0]
+                        dst_r = str(r[1]) if len(r) > 1 else ""
+                        if dst_r.lower() in ("", "-", "удалить", "del", "delete", "нет"):
+                            lines.append(f"{i}. `{src_r}` → 🚫 удалять")
+                        else:
+                            lines.append(f"{i}. `{src_r}` → `{dst_r}`")
+                else:
+                    lines.append("(пусто)")
+                lines += [
+                    "",
+                    "`.fullai replace add чё=чо` — заменить слово (или `.fullai replace add чё` — запретить и удалять)",
+                    "`.fullai replace del чё` — убрать правило",
+                    "`.fullai replace clear` — очистить все правила",
+                ]
+                await sender.send("\n".join(lines))
+                return
+            if act in ("add", "добавить", "доб"):
+                raw_rule = " ".join(rest[1:]).strip()
+                if not raw_rule:
+                    await sender.send("⚠️ `.fullai replace add чё=чо` (или `.fullai replace add слово` — удалять)")
+                    return
+                if "=" in raw_rule:
+                    src_r, dst_r = raw_rule.split("=", 1)
+                elif "->" in raw_rule:
+                    src_r, dst_r = raw_rule.split("->", 1)
+                else:
+                    src_r, dst_r = raw_rule, ""
+                src_r, dst_r = src_r.strip(), dst_r.strip()
+                if not src_r:
+                    await sender.send("⚠️ Не понял слово для замены")
+                    return
+                rules = [r for r in rules if str(r[0]).lower() != src_r.lower()]
+                rules.append([src_r, dst_r])
+                save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, replacements=rules)
+                shown = "🚫 удалять" if dst_r.lower() in ("", "-", "удалить", "del", "delete", "нет") else f"«{dst_r}»"
+                await sender.send(f"✅ Правило: «{src_r}» → {shown}")
+                return
+            if act in ("del", "remove", "удалить", "уд"):
+                src_r = " ".join(rest[1:]).strip().lower()
+                if not src_r:
+                    await sender.send("⚠️ `.fullai replace del чё`")
+                    return
+                rules = [r for r in rules if str(r[0]).lower() != src_r]
+                save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, replacements=rules)
+                await sender.send(f"✅ Правило для «{src_r}» убрано")
+                return
+            if act in ("clear", "reset", "очистить", "сброс"):
+                save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, replacements=[])
+                await sender.send("✅ Все замены и запреты очищены")
+                return
+            await sender.send("⚠️ `.fullai replace add чё=чо` | `.fullai replace del чё` | `.fullai replace clear`")
+            return
+        if sub in ("question", "questions", "вопрос", "вопросы", "q"):
+            rest = args[1:]
+            act = rest[0].lower() if rest else ""
+            qpool = list(cfg.get("questions") or [])
+            if act in ("add", "добавить", "доб"):
+                qtext = " ".join(rest[1:]).strip()
+                if not qtext:
+                    await sender.send("⚠️ `.fullai question add Как дела?`")
+                    return
+                qpool = qpool + [qtext[:200]]
+                save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, questions=qpool[-50:])
+                await sender.send(f"✅ Вопрос добавлен: «{qtext}»")
+                return
+            if act in ("del", "remove", "удалить", "уд") and len(rest) >= 2 and rest[1].isdigit():
+                idx = int(rest[1]) - 1
+                if 0 <= idx < len(qpool):
+                    removed = qpool.pop(idx)
+                    save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, questions=qpool)
+                    await sender.send(f"✅ Убран вопрос: «{removed}»")
+                else:
+                    await sender.send("⚠️ Нет вопроса с таким номером")
+                return
+            if act in ("clear", "reset", "очистить", "сброс"):
+                save_feature_settings(user_id, "fullai", FULLAI_DEFAULTS, questions=[])
+                await sender.send("✅ Свои вопросы очищены")
+                return
+            lines = ["❓ *Варианты вопросов FULLAI*", "-" * 28, "Твои вопросы:"]
+            if qpool:
+                lines += [f"{i}. {q}" for i, q in enumerate(qpool, 1)]
+            else:
+                lines.append("(своих нет — ИИ придумывает по теме разговора)")
+            lines += ["", "Запасные варианты (подсказки для ИИ):"]
+            lines += [f"• {q}" for q in FULLAI_QUESTION_POOL]
+            recent = cfg.get("recent_questions") or []
+            if recent:
+                lines += ["", "Недавно уже спрашивал (не повторяет):"]
+                lines += [f"• {q}" for q in recent[-10:]]
+            lines += [
+                "",
+                "`.fullai question add <вопрос>` — добавить свой вариант",
+                "`.fullai question del <номер>` — убрать свой",
+                "`.fullai question clear` — очистить свои",
+                "`.fullai askchance 40` — как часто задавать вопросы (% ответов)",
+            ]
+            await sender.send("\n".join(lines), parse_mode=None)
             return
         if sub in ("emoji", "эмодзи") and len(args) >= 2:
             v = _bool_arg(args[1])
@@ -3658,6 +3797,127 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                     pass
             return
         await sender.send("⚠️ Неизвестная подкоманда. Напиши `.fullai` — покажу настройки.")
+        return
+
+    # ---------- ПРЕЗЕНТАЦИИ (.презентация) ----------
+    if cmd in ("презентация", "presentation", "през", "slides"):
+        cfg = get_feature_settings(user_id, "presentation", PRES_DEFAULTS)
+        sub = args[0].lower() if args else ""
+
+        def pres_panel() -> str:
+            c2 = get_feature_settings(user_id, "presentation", PRES_DEFAULTS)
+            return (
+                "📊 *PRESENTATION — презентации от ИИ*\n" + "-" * 28 + "\n"
+                f"Слайдов: {c2.get('slides', 8)} (включая титульный)\n"
+                f"С картинками: {'да 🖼' if c2.get('images') else 'нет'}\n"
+                f"Формат файла: {c2.get('format', 'pptx')}\n"
+                f"Стиль: {c2.get('style', 'деловой')}\n"
+                f"Тема оформления: {'тёмная' if c2.get('theme') == 'dark' else 'светлая'}\n"
+                f"Тезисов на слайд: до {c2.get('bullets', 4)}\n"
+                f"Заметки докладчика: {'да' if c2.get('notes') else 'нет'}\n\n"
+                "🚀 `.презентация <тема>` — сделать презентацию\n"
+                "⚙️ *Настройка:* `.презентация настройка ...`\n"
+                "`.презентация настройка slides 10` — число слайдов (3–30)\n"
+                "`.презентация настройка images on|off` — с картинками или без\n"
+                "`.презентация настройка format pptx|pdf|txt` — каким файлом отправлять\n"
+                "`.презентация настройка style деловой|креативный|минимализм|яркий|научный|продающий`\n"
+                "`.презентация настройка theme light|dark` — светлая или тёмная\n"
+                "`.презентация настройка bullets 4` — тезисов на слайд (2–8)\n"
+                "`.презентация настройка notes on|off` — заметки докладчика (в pptx/txt)"
+            )
+
+        if sub in ("настройка", "настройки", "settings", "setting", "config"):
+            key = args[1].lower() if len(args) >= 2 else ""
+            val = args[2].strip() if len(args) >= 3 else ""
+            if not key:
+                await sender.send(pres_panel())
+                return
+            if key in ("slides", "слайды", "слайдов", "count") and val.isdigit():
+                v = max(3, min(30, int(val)))
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, slides=v)
+                await sender.send(f"✅ Слайдов: {v}\n\n" + pres_panel())
+                return
+            if key in ("images", "картинки", "img"):
+                v = _bool_arg(val)
+                if v is None:
+                    await sender.send("⚠️ `.презентация настройка images on|off`")
+                    return
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, images=v)
+                await sender.send(f"✅ Картинки: {'да' if v else 'нет'}\n\n" + pres_panel())
+                return
+            if key in ("format", "формат", "file", "файл"):
+                f = val.lower().lstrip(".")
+                if f == "powerpoint":
+                    f = "pptx"
+                if f not in PRES_FORMATS:
+                    await sender.send("⚠️ Формат: pptx, pdf или txt")
+                    return
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, format=f)
+                await sender.send(f"✅ Формат: {f}\n\n" + pres_panel())
+                return
+            if key in ("style", "стиль"):
+                if val.lower() not in PRES_STYLES:
+                    await sender.send("⚠️ Стили: " + ", ".join(PRES_STYLES))
+                    return
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, style=val.lower())
+                await sender.send(f"✅ Стиль: {val.lower()}\n\n" + pres_panel())
+                return
+            if key in ("theme", "тема", "оформление"):
+                t = val.lower()
+                if t in ("светлая", "light", "white", "светло"):
+                    t = "light"
+                elif t in ("тёмная", "темная", "dark", "чёрная", "черная"):
+                    t = "dark"
+                if t not in ("light", "dark"):
+                    await sender.send("⚠️ `.презентация настройка theme light|dark`")
+                    return
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, theme=t)
+                await sender.send(f"✅ Тема: {'тёмная' if t == 'dark' else 'светлая'}\n\n" + pres_panel())
+                return
+            if key in ("bullets", "тезисы", "пункты") and val.isdigit():
+                v = max(2, min(8, int(val)))
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, bullets=v)
+                await sender.send(f"✅ Тезисов на слайд: до {v}\n\n" + pres_panel())
+                return
+            if key in ("notes", "заметки"):
+                v = _bool_arg(val)
+                if v is None:
+                    await sender.send("⚠️ `.презентация настройка notes on|off`")
+                    return
+                save_feature_settings(user_id, "presentation", PRES_DEFAULTS, notes=v)
+                await sender.send(f"✅ Заметки: {'да' if v else 'нет'}\n\n" + pres_panel())
+                return
+            await sender.send("⚠️ Неизвестная настройка. Напиши `.презентация настройка`")
+            return
+
+        topic = " ".join(args).strip()
+        if not topic:
+            await sender.send(pres_panel())
+            return
+        st = await sender.send(f"📊 *Делаю презентацию:* {topic[:80]}…\nЭто может занять до минуты.")
+        data, filename, plan, err, fmt_out = await make_presentation(topic, cfg)
+        if not data:
+            try:
+                await sender.edit(st.message_id, f"❌ Не получилось: {err}")
+            except Exception:
+                await sender.send(f"❌ Не получилось: {err}")
+            return
+        total_slides = len(plan.get("slides") or []) + 1
+        try:
+            await sender.document(
+                data, filename,
+                caption=f"📊 {plan.get('title') or topic[:80]} — слайдов: {total_slides}, формат: {fmt_out}"
+            )
+        except Exception as e:
+            try:
+                await sender.edit(st.message_id, f"❌ Не удалось отправить файл: {str(e)[:150]}")
+            except Exception:
+                pass
+            return
+        try:
+            await sender.edit(st.message_id, f"✅ Готово: {filename} ({len(data) // 1024} КБ)")
+        except Exception:
+            pass
         return
 
     # ---------- DOX ----------
@@ -5703,7 +5963,11 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 "😈 *TROL — настройки ИИ-тролля*\n"
                 + "-" * 28 + "\n"
                 f"Жёсткость: {c2.get('harshness', 4)}/5\n"
-                f"Маты: {'разрешены' if c2.get('mat') else 'запрещены'}\n\n"
+                f"Маты: {'разрешены' if c2.get('mat') else 'запрещены'}\n"
+                f"Диалог-тролль: {'включён ✅' if c2.get('enabled') else 'выключен ❌'}\n"
+                f"Шанс ответить на входящее: {c2.get('chance', 100)}%\n\n"
+                "`.trol on` / `.trol off` — сам отвечает и троллит в диалоге (личные Business-чаты)\n"
+                "`.trol chance 100` — как часто отвечать на входящие (%)\n"
                 "`.trol ai <текст>` — ответить/обозвать в ответ (или ответом на сообщение)\n"
                 "`.trol <текст>` — печатать текст по словам\n"
                 "`.trol harshness 1-5` — жёсткость (1 мягко … 5 очень жёстко)\n"
@@ -5712,6 +5976,26 @@ async def process_command(message: Message, user_id: int, sender: Sender):
 
         if not args:
             await sender.send(trol_panel())
+            return
+        if sub in ("on", "off", "вкл", "выкл", "dialog", "диалог", "режим"):
+            if sub in ("dialog", "диалог", "режим"):
+                v = _bool_arg(args[1]) if len(args) >= 2 else None
+            else:
+                v = _bool_arg(sub)
+            if v is None:
+                await sender.send("⚠️ `.trol on` / `.trol off`")
+                return
+            save_feature_settings(user_id, "trol", TROL_DEFAULTS, enabled=v)
+            await sender.send(
+                ("✅ Тролль-диалог включён. Буду сам отвечать и троллить собеседника в личных Business-чатах."
+                 if v else "❌ Тролль-диалог выключен.")
+                + "\n\n" + trol_panel()
+            )
+            return
+        if sub in ("chance", "шанс", "частота") and len(args) >= 2 and args[1].isdigit():
+            v = max(0, min(100, int(args[1])))
+            save_feature_settings(user_id, "trol", TROL_DEFAULTS, chance=v)
+            await sender.send(f"✅ Шанс ответить на входящее: {v}%\n\n" + trol_panel())
             return
         if sub in ("harshness", "жесткость", "жёсткость", "level", "жёсткость") and len(args) >= 2 and args[1].isdigit():
             v = max(1, min(5, int(args[1])))
@@ -6474,12 +6758,13 @@ async def ai_ask_ru(query: str, prefer_quality: bool = True) -> tuple[str | None
 # FEATURES НА НЕЙРОСЕТИ: .trol ai / .holiday / .fullai
 # ============================================================
 
-TROL_DEFAULTS = {"harshness": 4, "mat": True}
+TROL_DEFAULTS = {"harshness": 4, "mat": True, "enabled": False, "chance": 100}
 HOLIDAY_DEFAULTS = {"tone": "тёплый", "words": 50, "typos": False, "emoji": True}
 HOLIDAY_TONES = ("тёплый", "смешной", "официальный", "романтичный", "дружеский", "торжественный")
 FULLAI_DEFAULTS = {
     "enabled": False,
     "ask": True,
+    "ask_chance": 40,
     "style": True,
     "emoji": True,
     "chance": 30,
@@ -6487,7 +6772,61 @@ FULLAI_DEFAULTS = {
     "chat_id": 0,
     "history": 300,
     "last_proactive": "",
+    "replacements": [["чё", "чо"], ["шо", "что"], ["ваще", "вообще"]],
+    "questions": [],
+    "recent_questions": [],
 }
+FULLAI_QUESTION_POOL = [
+    "Как дела?", "Что нового?", "Как прошёл день?", "Чем занимаешься?",
+    "Как настроение?", "Что интересного сегодня было?", "Как выходные?",
+    "Как работа/учёба?", "Что думаешь об этом?", "А у тебя как?",
+    "Как самочувствие?", "Какие планы на вечер?", "Что слушаешь сейчас?",
+    "Где сейчас находишься?", "Как давно этим занимаешься?",
+]
+
+
+def _question_sentences(text: str) -> list[str]:
+    """Предложения-вопросы из текста."""
+    out: list[str] = []
+    for part in re.split(r"(?<=[?!.])\s+|\n+", text or ""):
+        p = part.strip()
+        if p.endswith("?") and len(p) > 2:
+            out.append(p[:160])
+    return out
+
+
+def apply_fullai_replacements(text: str, rules) -> str:
+    """Заменяет запрещённые слова/фразы по правилам [[что, на что], ...].
+    Пустая замена (или «-»/«удалить») — слово убирается."""
+    if not text:
+        return text
+    clean: list[tuple[str, str]] = []
+    for item in rules or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 1:
+            src = str(item[0] or "").strip()
+            dst = str(item[1] if len(item) > 1 else "").strip()
+            if src:
+                clean.append((src, dst))
+    for src, dst in sorted(clean, key=lambda x: len(x[0]), reverse=True):
+        remove = dst.lower() in ("", "-", "удалить", "del", "delete", "нет")
+        pattern = re.compile(
+            r"(?<![\wа-яёА-ЯЁ])" + re.escape(src) + r"(?![\wа-яёА-ЯЁ])",
+            re.IGNORECASE,
+        )
+
+        def _repl(m, _dst=dst, _remove=remove):
+            if _remove:
+                return ""
+            m0 = m.group(0)
+            if m0[:1].isupper() and _dst:
+                return _dst[:1].upper() + _dst[1:]
+            return _dst
+
+        text = pattern.sub(_repl, text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r",\s*,+", ",", text)
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    return text.strip()
 
 
 def _bool_arg(value: str) -> bool | None:
@@ -6500,7 +6839,8 @@ def _bool_arg(value: str) -> bool | None:
 
 
 async def ai_trol_roast(target_name: str, target_text: str,
-                        harshness: int, mat: bool) -> tuple[str | None, str]:
+                        harshness: int, mat: bool,
+                        dialogue: str = "") -> tuple[str | None, str]:
     """ИИ-троллинг: жёстко унизить собеседника в ответ на его слова."""
     harshness = max(1, min(5, int(harshness)))
     level = {
@@ -6515,17 +6855,41 @@ async def ai_trol_roast(target_name: str, target_text: str,
         if mat else
         "БЕЗ матов и грубых ругательств — только едкая ирония, сарказм и унижение словами."
     )
+    context = ""
+    if dialogue:
+        context = "Переписка (последние сообщения):\n" + dialogue[:2500] + "\n\n"
     query = (
-        "Ты — дерзкий тролль в интернет-переписке. Собеседник тебя задел или обозвал — "
-        "унизь и обзови его в ответ.\n"
+        "Ты — дерзкий тролль в интернет-переписке и сам ведёшь диалог. "
+        "Отвечай собеседнику на его последнее сообщение: подкалывай, унижай и обзывай его в ответ. "
+        "Не повторяй свои прошлые ответки.\n"
         f"Уровень жёсткости: {harshness}/5 — {level}.\n"
         f"{mat_rule}\n"
         f"Собеседник: {target_name or 'собеседник'}.\n"
-        f"Его сообщение: «{(target_text or '')[:600]}»\n\n"
+        f"Его последнее сообщение: «{(target_text or '')[:600]}»\n\n"
+        f"{context}"
         "Напиши одну короткую убийственную ответку (1–2 предложения). "
         "Только текст ответки, без пояснений и без кавычек. На русском языке."
     )
     return await ai_ask(query)
+
+
+async def ai_trol_dialog(owner_id: int, chat_id: int, harshness: int, mat: bool,
+                         target_name: str = "собеседник") -> tuple[str | None, str]:
+    """Тролль сам отвечает в диалоге: берёт контекст переписки и троллит."""
+    rows = get_history_messages(chat_id, 16) if chat_id else []
+    lines: list[str] = []
+    last_in = ""
+    name = target_name
+    for r in rows:
+        txt = str(r.get("text") or "")[:300]
+        if r.get("sender_id") == owner_id:
+            who = "Я"
+        else:
+            who = r.get("sender_name") or target_name or "Собеседник"
+            last_in = txt
+            name = who
+        lines.append(f"{who}: {txt}")
+    return await ai_trol_roast(name, last_in, harshness, mat, dialogue="\n".join(lines))
 
 
 async def ai_holiday_greeting(holiday: str, recipient: str, tone: str,
@@ -6610,7 +6974,8 @@ async def build_fullai_profile(owner_id: int,
 
 
 async def fullai_generate(owner_id: int, chat_id: int, mode: str = "reply",
-                          hint: str = "") -> tuple[str | None, str]:
+                          hint: str = "",
+                          force_question: bool | None = None) -> tuple[str | None, str]:
     """Сгенерировать сообщение от первого лица в стиле владельца.
     mode: reply — ответить на последнее входящее, first — написать первым."""
     cfg = get_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS)
@@ -6622,15 +6987,54 @@ async def fullai_generate(owner_id: int, chat_id: int, mode: str = "reply",
             style_text = built
     rows = get_history_messages(chat_id, 16) if chat_id else []
     lines = []
+    interlocutor_questions: list[str] = []
     for r in rows:
+        txt = str(r.get("text") or "")[:300]
         who = "Я" if r.get("sender_id") == owner_id else (r.get("sender_name") or "Собеседник")
-        lines.append(f"{who}: {str(r.get('text') or '')[:300]}")
+        if r.get("sender_id") != owner_id:
+            interlocutor_questions += _question_sentences(txt)
+        lines.append(f"{who}: {txt}")
     dialogue = "\n".join(lines) or "(переписки пока нет)"
-    ask_rule = (
-        "Ты можешь и умеешь задавать собеседнику встречный вопрос о нём самом "
-        "(как дела, что нового, как прошёл день и т.п.)."
-        if cfg.get("ask") else
-        "Не задавай встречных вопросов."
+    recent_q = [str(x) for x in (cfg.get("recent_questions") or []) if str(x).strip()]
+    custom_q = [str(x).strip() for x in (cfg.get("questions") or []) if str(x).strip()]
+    q_pool = custom_q + [q for q in FULLAI_QUESTION_POOL if q not in custom_q]
+    if force_question is None:
+        ask_chance = max(0, min(100, int(cfg.get("ask_chance", 40) or 0)))
+        want_question = bool(cfg.get("ask")) and random.randint(1, 100) <= ask_chance
+    else:
+        want_question = bool(cfg.get("ask")) and bool(force_question)
+    if not cfg.get("ask"):
+        ask_rule = "Не задавай собеседнику никаких вопросов."
+    elif want_question:
+        ask_rule = (
+            "В этом сообщении задай собеседнику ОДИН вопрос — только по теме текущего "
+            "разговора (о том, что обсуждается прямо сейчас). "
+            "Не задавай вопрос, если собеседник уже задавал такой или похожий вопрос. "
+            "Не повторяй свои недавние вопросы и не перефразируй их — выбери свежий вариант."
+        )
+        if recent_q:
+            ask_rule += " Твои недавние вопросы (не повторяй): " + "; ".join(recent_q[-12:]) + "."
+        if interlocutor_questions:
+            ask_rule += (" Собеседник уже спрашивал (такое не спрашивай): "
+                         + "; ".join(interlocutor_questions[-8:]) + ".")
+        ask_rule += " Варианты-подсказки: " + "; ".join(q_pool[:12]) + "."
+    else:
+        ask_rule = "В этом сообщении НЕ задавай вопросов — только ответь по смыслу."
+    repl_rules = cfg.get("replacements") or []
+    repl_parts: list[str] = []
+    for item in repl_rules:
+        if isinstance(item, (list, tuple)) and len(item) >= 1:
+            src = str(item[0] or "").strip()
+            dst = str(item[1] if len(item) > 1 else "").strip()
+            if not src:
+                continue
+            if dst.lower() in ("", "-", "удалить", "del", "delete", "нет"):
+                repl_parts.append(f"«{src}» запрещено — не пиши это слово")
+            else:
+                repl_parts.append(f"вместо «{src}» пиши «{dst}»")
+    repl_block = (
+        "Запрещённые слова и замены (соблюдай строго): " + "; ".join(repl_parts) + ".\n"
+        if repl_parts else ""
     )
     emoji_rule = "Эмодзи используй только если это в твоём стиле." if cfg.get("emoji") else "Не используй эмодзи."
     style_block = (
@@ -6653,13 +7057,20 @@ async def fullai_generate(owner_id: int, chat_id: int, mode: str = "reply",
     query = (
         "Ты — реальный человек и переписываешься в Telegram от первого лица как владелец аккаунта. "
         "Не раскрывай, что это ИИ.\n"
-        f"{task}\n{ask_rule}\n{emoji_rule}\n"
+        f"{task}\n{ask_rule}\n{emoji_rule}\n{repl_block}"
         "Пиши коротко, как в мессенджере. Только текст сообщения, без пояснений и кавычек. "
         "На русском языке.\n\n"
         f"{style_block}"
         f"Переписка с собеседником (последние сообщения):\n{dialogue}"
     )
-    return await ai_ask(query)
+    answer, err = await ai_ask(query)
+    if answer:
+        answer = apply_fullai_replacements(answer, repl_rules)
+        asked = _question_sentences(answer)
+        if asked:
+            save_feature_settings(owner_id, "fullai", FULLAI_DEFAULTS,
+                                  recent_questions=(recent_q + asked)[-25:])
+    return answer, err
 
 
 async def fullai_tick():
@@ -6699,6 +7110,410 @@ async def fullai_tick():
                 log.info("fullai: написал первым owner=%s chat=%s", owner_id, chat_id)
         except Exception as e:
             log.warning("fullai tick failed: %s", e)
+
+
+# --- Презентации (.презентация) ---
+
+PRES_DEFAULTS = {
+    "slides": 8,
+    "images": True,
+    "format": "pptx",
+    "style": "деловой",
+    "theme": "light",
+    "bullets": 4,
+    "notes": True,
+}
+PRES_STYLES = ("деловой", "креативный", "минимализм", "яркий", "научный", "продающий")
+PRES_FORMATS = ("pptx", "pdf", "txt")
+PRES_THEMES = {
+    "light": {"bg": (250, 250, 252), "accent": (37, 99, 235), "text": (24, 28, 38), "muted": (90, 98, 115)},
+    "dark": {"bg": (18, 22, 32), "accent": (96, 165, 250), "text": (240, 244, 250), "muted": (170, 180, 200)},
+}
+_PRES_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
+
+def _pres_font(size: int, bold: bool = False):
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    try:
+        return ImageFont.truetype(os.path.join(_PRES_FONT_DIR, name), size)
+    except Exception:
+        try:
+            return ImageFont.load_default(size=size)
+        except Exception:
+            return ImageFont.load_default()
+
+
+def _parse_presentation_json(answer: str) -> dict | None:
+    text = (answer or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    raw = text[start:end + 1]
+    try:
+        data = json.loads(raw)
+    except Exception:
+        try:
+            data = json.loads(raw.replace("“", '"').replace("”", '"'))
+        except Exception:
+            return None
+    if not isinstance(data, dict) or not isinstance(data.get("slides"), list):
+        return None
+    slides: list[dict] = []
+    for s in data["slides"]:
+        if not isinstance(s, dict):
+            continue
+        ttl = str(s.get("title") or "").strip()
+        bl = s.get("bullets")
+        if isinstance(bl, str):
+            bl = [bl]
+        if not isinstance(bl, list):
+            bl = []
+        bl = [str(b).strip() for b in bl if str(b).strip()]
+        if not ttl and not bl:
+            continue
+        slides.append({
+            "title": ttl[:120],
+            "bullets": bl[:10],
+            "image_prompt": str(s.get("image_prompt") or "").strip()[:300],
+            "notes": str(s.get("notes") or "").strip()[:1200],
+        })
+    if not slides:
+        return None
+    return {
+        "title": str(data.get("title") or "").strip()[:140],
+        "subtitle": str(data.get("subtitle") or "").strip()[:200],
+        "image_prompt": str(data.get("image_prompt") or "").strip()[:300],
+        "slides": slides,
+    }
+
+
+def _fallback_presentation_plan(topic: str, answer: str, total: int, bullets: int) -> dict:
+    lines = [ln.strip(" -•*\t") for ln in (answer or "").splitlines() if ln.strip()]
+    lines = [ln for ln in lines if len(ln) > 2][:max(bullets, 6) * max(1, total - 1)]
+    slides: list[dict] = []
+    per = max(1, bullets)
+    for i in range(0, len(lines), per):
+        part = lines[i:i + per]
+        if part:
+            slides.append({
+                "title": part[0][:80],
+                "bullets": part[:bullets],
+                "image_prompt": "",
+                "notes": "",
+            })
+    if not slides:
+        slides = [{
+            "title": topic[:80],
+            "bullets": ["ИИ не смог разобрать ответ, попробуй ещё раз"],
+            "image_prompt": "",
+            "notes": "",
+        }]
+    return {"title": topic[:120], "subtitle": "Сгенерировано ИИ", "image_prompt": "", "slides": slides}
+
+
+async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]:
+    total = max(3, min(30, int(cfg.get("slides") or 8)))
+    bullets = max(2, min(8, int(cfg.get("bullets") or 4)))
+    style = cfg.get("style") or "деловой"
+    content_slides = max(1, total - 1)
+    query = (
+        "Ты — эксперт по созданию презентаций. Составь план презентации на русском языке.\n"
+        f"Тема: «{topic}». Стиль: {style}.\n"
+        f"Всего слайдов: {total} (титульный + {content_slides} содержательных).\n"
+        f"На каждом содержательном слайде: заголовок, от {max(2, bullets - 1)} до {bullets} коротких тезисов "
+        "(не длиннее 12 слов каждый), image_prompt — короткое описание картинки на английском, "
+        "notes — 1–3 предложения заметок докладчика на русском.\n"
+        "У титульного слайда: title (название), subtitle (подзаголовок), image_prompt.\n"
+        "Верни СТРОГО валидный JSON без markdown-обёртки:\n"
+        '{"title": "...", "subtitle": "...", "image_prompt": "...", "slides": ['
+        '{"title": "...", "bullets": ["..."], "image_prompt": "...", "notes": "..."}]}\n'
+        f"В массиве slides — ровно {content_slides} содержательных слайдов (без титульного). "
+        "Текст слайдов — на русском, image_prompt — на английском."
+    )
+    answer, err = await ai_ask(query)
+    if not answer:
+        return None, err
+    plan = _parse_presentation_json(answer)
+    if not plan:
+        plan = _fallback_presentation_plan(topic, answer, total, bullets)
+    return plan, ""
+
+
+async def _pres_download_image(prompt: str, seed: int, timeout: int = 35) -> Image.Image | None:
+    if not prompt:
+        return None
+    url = ("https://image.pollinations.ai/prompt/" + quote(prompt[:280])
+           + f"?width=1024&height=576&nologo=true&seed={seed}")
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.read()
+        img = Image.open(BytesIO(data))
+        img = img.convert("RGB")
+        img.load()
+        return img
+    except Exception as e:
+        log.info("presentation image failed: %s", str(e)[:120])
+        return None
+
+
+def _fit_cover(img: Image.Image, w: int, h: int) -> Image.Image:
+    ratio = max(w / img.width, h / img.height)
+    nw, nh = max(1, int(img.width * ratio + 0.5)), max(1, int(img.height * ratio + 0.5))
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    img = img.resize((nw, nh), resample)
+    left, top = (nw - w) // 2, (nh - h) // 2
+    return img.crop((left, top, left + w, top + h))
+
+
+def _wrap_text(draw, text: str, font, max_width: int) -> list[str]:
+    words = str(text or "").split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        try:
+            tw = draw.textlength(test, font=font)
+        except Exception:
+            tw = len(test) * getattr(font, "size", 20) * 0.6
+        if tw <= max_width or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _build_txt(plan: dict, cfg: dict) -> bytes:
+    lines = [str(plan.get("title") or "Презентация").upper()]
+    if plan.get("subtitle"):
+        lines.append(str(plan["subtitle"]))
+    lines.append("")
+    for i, sl in enumerate(plan.get("slides") or [], 2):
+        lines.append(f"=== Слайд {i}: {sl.get('title') or ''} ===")
+        for b in sl.get("bullets") or []:
+            lines.append(f"• {b}")
+        if cfg.get("notes") and sl.get("notes"):
+            lines.append(f"[Заметки: {sl['notes']}]")
+        lines.append("")
+    return "\n".join(lines).encode("utf-8")
+
+
+def _build_pptx(plan: dict, cfg: dict, images: list) -> bytes:
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from pptx.enum.shapes import MSO_SHAPE
+
+    theme = PRES_THEMES.get(str(cfg.get("theme") or "light"), PRES_THEMES["light"])
+
+    def rgb(c):
+        return RGBColor(*c)
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+
+    def set_bg(slide, color):
+        fill = slide.background.fill
+        fill.solid()
+        fill.fore_color.rgb = rgb(color)
+
+    def add_rect(slide, x, y, w, h, color):
+        shp = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, x, y, w, h)
+        shp.fill.solid()
+        shp.fill.fore_color.rgb = rgb(color)
+        shp.line.fill.background()
+
+    def add_text(slide, text, x, y, w, h, size, color, bold=False,
+                 align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP):
+        tb = slide.shapes.add_textbox(x, y, w, h)
+        tf = tb.text_frame
+        tf.word_wrap = True
+        tf.vertical_anchor = anchor
+        tf.margin_left = tf.margin_right = Pt(4)
+        tf.margin_top = tf.margin_bottom = Pt(2)
+        p = tf.paragraphs[0]
+        p.alignment = align
+        first = True
+        for line in str(text).split("\n"):
+            if not first:
+                p = tf.add_paragraph()
+                p.alignment = align
+            r = p.add_run()
+            r.text = line
+            r.font.size = Pt(size)
+            r.font.bold = bold
+            r.font.color.rgb = rgb(color)
+            r.font.name = "Calibri"
+            first = False
+        return tb
+
+    def add_img(slide, img, x, y, w, h):
+        buf = BytesIO()
+        _fit_cover(img, 1100, 800).save(buf, "JPEG", quality=88)
+        buf.seek(0)
+        slide.shapes.add_picture(buf, x, y, w, h)
+
+    # титульный слайд
+    s = prs.slides.add_slide(blank)
+    set_bg(s, theme["bg"])
+    add_rect(s, 0, 0, prs.slide_width, Inches(0.18), theme["accent"])
+    img0 = images[0] if (cfg.get("images") and images) else None
+    text_w = Inches(7.2) if img0 is not None else prs.slide_width - Inches(1.2)
+    add_text(s, plan.get("title") or "Презентация", Inches(0.7), Inches(1.7), text_w,
+             Inches(2.5), 40, theme["text"], True, anchor=MSO_ANCHOR.MIDDLE)
+    add_rect(s, Inches(0.75), Inches(4.4), Inches(1.6), Inches(0.08), theme["accent"])
+    if plan.get("subtitle"):
+        add_text(s, plan["subtitle"], Inches(0.7), Inches(4.65), text_w, Inches(1.5),
+                 20, theme["muted"])
+    if img0 is not None:
+        add_img(s, img0, Inches(8.2), Inches(0.7), Inches(4.5), Inches(6.1))
+
+    for idx, sl in enumerate(plan.get("slides") or [], 1):
+        s = prs.slides.add_slide(blank)
+        set_bg(s, theme["bg"])
+        add_rect(s, 0, 0, prs.slide_width, Inches(0.12), theme["accent"])
+        add_text(s, sl.get("title") or f"Слайд {idx + 1}", Inches(0.6), Inches(0.42),
+                 prs.slide_width - Inches(1.2), Inches(1.0), 30, theme["text"], True)
+        add_rect(s, Inches(0.65), Inches(1.42), Inches(1.2), Inches(0.06), theme["accent"])
+        img = images[idx] if idx < len(images) else None
+        if not cfg.get("images"):
+            img = None
+        body_w = Inches(6.8) if img is not None else prs.slide_width - Inches(1.2)
+        tb = s.shapes.add_textbox(Inches(0.65), Inches(1.8), body_w, Inches(5.0))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        bullets = sl.get("bullets") or []
+        for i, b in enumerate(bullets):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.space_after = Pt(10)
+            r = p.add_run()
+            r.text = "• " + str(b)
+            r.font.size = Pt(20)
+            r.font.color.rgb = rgb(theme["text"])
+            r.font.name = "Calibri"
+        if img is not None:
+            add_img(s, img, Inches(7.8), Inches(1.7), Inches(5.0), Inches(4.5))
+        if cfg.get("notes") and sl.get("notes"):
+            try:
+                s.notes_slide.notes_text_frame.text = str(sl["notes"])
+            except Exception:
+                pass
+
+    out = BytesIO()
+    prs.save(out)
+    return out.getvalue()
+
+
+def _build_pdf(plan: dict, cfg: dict, images: list) -> bytes:
+    theme = PRES_THEMES.get(str(cfg.get("theme") or "light"), PRES_THEMES["light"])
+    W, H = 1280, 720
+    pages = []
+
+    def new_page():
+        im = Image.new("RGB", (W, H), theme["bg"])
+        return im, ImageDraw.Draw(im)
+
+    def paste_img(im, img, x, y, w, h):
+        if img is not None:
+            im.paste(_fit_cover(img, w, h), (x, y))
+
+    # титульный
+    im, d = new_page()
+    d.rectangle([0, 0, W, 14], fill=theme["accent"])
+    img0 = images[0] if (cfg.get("images") and images) else None
+    text_w = 660 if img0 is not None else W - 100
+    f_title, f_sub = _pres_font(52, True), _pres_font(26)
+    y = 200
+    for line in _wrap_text(d, plan.get("title") or "Презентация", f_title, text_w):
+        d.text((60, y), line, font=f_title, fill=theme["text"])
+        y += 64
+    d.rectangle([64, y + 10, 200, y + 18], fill=theme["accent"])
+    y += 50
+    for line in _wrap_text(d, plan.get("subtitle") or "", f_sub, text_w):
+        d.text((60, y), line, font=f_sub, fill=theme["muted"])
+        y += 34
+    paste_img(im, img0, 760, 80, 460, 560)
+    pages.append(im)
+
+    f_h, f_b, f_num = _pres_font(36, True), _pres_font(23), _pres_font(16)
+    for idx, sl in enumerate(plan.get("slides") or [], 1):
+        im, d = new_page()
+        d.rectangle([0, 0, W, 10], fill=theme["accent"])
+        y = 40
+        for line in _wrap_text(d, sl.get("title") or f"Слайд {idx + 1}", f_h, W - 110)[:2]:
+            d.text((55, y), line, font=f_h, fill=theme["text"])
+            y += 46
+        d.rectangle([58, y + 6, 160, y + 13], fill=theme["accent"])
+        y += 34
+        img = images[idx] if idx < len(images) else None
+        if not cfg.get("images"):
+            img = None
+        text_w = 640 if img is not None else W - 110
+        for b in sl.get("bullets") or []:
+            lines = _wrap_text(d, "• " + str(b), f_b, text_w)
+            for j, line in enumerate(lines):
+                if y > H - 55:
+                    break
+                d.text((62 if j == 0 else 86, y), line, font=f_b, fill=theme["text"])
+                y += 32
+            y += 12
+            if y > H - 55:
+                break
+        paste_img(im, img, 730, 120, 490, 500)
+        d.text((W - 60, H - 34), str(idx + 1), font=f_num, fill=theme["muted"])
+        pages.append(im)
+    out = BytesIO()
+    pages[0].save(out, format="PDF", save_all=True, append_images=pages[1:], resolution=96.0)
+    return out.getvalue()
+
+
+async def make_presentation(topic: str, cfg: dict) -> tuple[bytes | None, str, dict | None, str, str]:
+    """Делает презентацию. Возвращает (данные, имя файла, план, ошибка, формат)."""
+    plan, err = await ai_presentation_plan(topic, cfg)
+    if not plan:
+        return None, "", None, err, ""
+    slides = plan.get("slides") or []
+    images: list = [None] * (len(slides) + 1)
+    if cfg.get("images"):
+        prompts = [plan.get("image_prompt") or plan.get("title") or topic]
+        for sl in slides:
+            prompts.append(sl.get("image_prompt") or sl.get("title") or topic)
+        sem = asyncio.Semaphore(3)
+
+        async def _fetch(i, p):
+            async with sem:
+                return i, await _pres_download_image(p, seed=1000 + i)
+
+        raw = await asyncio.gather(*[_fetch(i, p) for i, p in enumerate(prompts)],
+                                   return_exceptions=True)
+        for item in raw:
+            if isinstance(item, tuple) and item[1] is not None:
+                images[item[0]] = item[1]
+    fmt = str(cfg.get("format") or "pptx").lower()
+    if fmt not in PRES_FORMATS:
+        fmt = "pptx"
+    if fmt == "txt":
+        data = _build_txt(plan, cfg)
+    elif fmt == "pdf":
+        data = _build_pdf(plan, cfg, images)
+    else:
+        try:
+            data = _build_pptx(plan, cfg, images)
+        except Exception as e:
+            log.warning("pptx build failed, fallback to pdf: %s", e)
+            data = _build_pdf(plan, cfg, images)
+            fmt = "pdf"
+    safe = re.sub(r"[^\wа-яёА-ЯЁ\-]+", "_", topic.strip())[:40].strip("_") or "presentation"
+    return data, f"{safe}.{fmt}", plan, "", fmt
 
 
 # Совместимость со старыми вызовами/тестами

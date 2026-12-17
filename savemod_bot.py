@@ -3813,7 +3813,7 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 f"Формат файла: {c2.get('format', 'pptx')}\n"
                 f"Стиль: {c2.get('style', 'деловой')}\n"
                 f"Тема оформления: {'тёмная' if c2.get('theme') == 'dark' else 'светлая'}\n"
-                f"Тезисов на слайд: до {c2.get('bullets', 4)}\n"
+                f"Тезисов на слайд: {c2.get('bullets', 6)} (минимум 6, длинные)\n"
                 f"Заметки докладчика: {'да' if c2.get('notes') else 'нет'}\n\n"
                 "🚀 `.презентация <тема>` — сделать презентацию\n"
                 "⚙️ *Настройка:* `.презентация настройка ...`\n"
@@ -3822,7 +3822,7 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 "`.презентация настройка format pptx|pdf|txt` — каким файлом отправлять\n"
                 "`.презентация настройка style деловой|креативный|минимализм|яркий|научный|продающий`\n"
                 "`.презентация настройка theme light|dark` — светлая или тёмная\n"
-                "`.презентация настройка bullets 4` — тезисов на слайд (2–8)\n"
+                "`.презентация настройка bullets 6` — тезисов на слайд (6–8)\n"
                 "`.презентация настройка notes on|off` — заметки докладчика (в pptx/txt)"
             )
 
@@ -3875,9 +3875,9 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 await sender.send(f"✅ Тема: {'тёмная' if t == 'dark' else 'светлая'}\n\n" + pres_panel())
                 return
             if key in ("bullets", "тезисы", "пункты") and val.isdigit():
-                v = max(2, min(8, int(val)))
+                v = max(PRES_MIN_BULLETS, min(8, int(val)))
                 save_feature_settings(user_id, "presentation", PRES_DEFAULTS, bullets=v)
-                await sender.send(f"✅ Тезисов на слайд: до {v}\n\n" + pres_panel())
+                await sender.send(f"✅ Тезисов на слайд: {v}\n\n" + pres_panel())
                 return
             if key in ("notes", "заметки"):
                 v = _bool_arg(val)
@@ -3894,7 +3894,7 @@ async def process_command(message: Message, user_id: int, sender: Sender):
         if not topic:
             await sender.send(pres_panel())
             return
-        st = await sender.send(f"📊 *Делаю презентацию:* {topic[:80]}…\nЭто может занять до минуты.")
+        st = await sender.send(f"📊 *Делаю презентацию:* {topic[:80]}…\nЭто может занять до пары минут.")
         data, filename, plan, err, fmt_out = await make_presentation(topic, cfg)
         if not data:
             try:
@@ -7157,9 +7157,23 @@ PRES_DEFAULTS = {
     "format": "pptx",
     "style": "деловой",
     "theme": "light",
-    "bullets": 4,
+    "bullets": 6,
     "notes": True,
 }
+PRES_MIN_BULLETS = 6
+PRES_HF_SPACE = os.getenv("PRES_IMAGE_HF_SPACE", "black-forest-labs-flux-1-schnell").strip()
+PRES_OVH_IMAGE_URL = os.getenv(
+    "PRES_IMAGE_OVH_URL",
+    "https://stable-diffusion-xl.endpoints.kepler.ai.cloud.ovh.net/api/text2image"
+).strip()
+_PRES_OVH_LOCK = asyncio.Lock()
+_PRES_OVH_LAST = 0.0
+PRES_GEMINI_IMAGE_MODELS = [
+    m.strip() for m in os.getenv(
+        "PRES_GEMINI_IMAGE_MODELS",
+        "gemini-3.1-flash-image,gemini-3.1-flash-lite-image,gemini-2.5-flash-image"
+    ).split(",") if m.strip()
+]
 PRES_STYLES = ("деловой", "креативный", "минимализм", "яркий", "научный", "продающий")
 PRES_FORMATS = ("pptx", "pdf", "txt")
 PRES_THEMES = {
@@ -7183,7 +7197,11 @@ def _pres_font(size: int, bold: bool = False):
 PRES_SYSTEM = (
     "Ты — составитель презентаций. Ты отдаёшь строго валидный JSON, без markdown, "
     "без комментариев и без эмодзи. Никогда не пиши в тексте слайдов служебные поля "
-    "(image_prompt, notes, bullets, title) и JSON-разметку."
+    "(image_prompt, notes, bullets, title) и JSON-разметку. Каждый тезис — длинная "
+    "законченная мысль с конкретными фактами, цифрами, названиями или примерами. "
+    "Запрещены пустые заголовки и пункты вроде «Самое важное», «Выводы», «Итоги» "
+    "без конкретики: если слайд называется «Выводы» или «Самое важное», каждый его "
+    "пункт должен называть конкретный факт, цифру или имя по теме."
 )
 _PRES_SERVICE_MARKERS = (
     "image_prompt", "image prompt", "промпт для картинки", "prompt for image",
@@ -7253,7 +7271,7 @@ def _pres_clean_slide(s) -> dict | None:
         bl = []
     bullets: list[str] = []
     for b in bl:
-        t = _pres_clean_text(b, 180)
+        t = _pres_clean_text(b, 190)
         if not t or _pres_is_service_line(t):
             continue
         if t in bullets:
@@ -7367,12 +7385,13 @@ def _fallback_presentation_plan(topic: str, answer: str, total: int, bullets: in
             continue
         if _pres_is_service_line(raw) or '"' in raw or "{" in raw or "}" in raw:
             continue
-        t = _pres_clean_text(raw, 180)
+        t = _pres_clean_text(raw, 190)
         if len(t) > 2 and not _pres_is_service_line(t):
             lines.append(t)
-    lines = lines[:max(bullets, 6) * max(1, total - 1)]
+    bullets = max(PRES_MIN_BULLETS, int(bullets))
+    lines = lines[:bullets * max(1, total - 1)]
     slides: list[dict] = []
-    per = max(1, bullets)
+    per = bullets
     for i in range(0, len(lines), per):
         part = lines[i:i + per]
         if part:
@@ -7393,13 +7412,58 @@ def _fallback_presentation_plan(topic: str, answer: str, total: int, bullets: in
 
 
 def _pres_filler_slides(topic: str, need: int, bullets: int) -> list[dict]:
+    """Крайний случай, если ИИ не дал достаточно слайдов. Все пункты с темой."""
+    t = (topic or "тема").strip()[:60] or "тема"
+    bullets = max(PRES_MIN_BULLETS, int(bullets))
     names = [
-        ("Ключевые факты", ["Коротко о главном по теме «{t}»", "Важные цифры и примеры", "Что стоит запомнить"]),
-        ("Как это работает", ["Основные принципы и механизмы", "Что влияет на результат", "Простой пример из практики"]),
-        ("Преимущества", ["Что даёт тема «{t}» на практике", "Экономия времени и ресурсов", "Рост качества и результата"]),
-        ("Трудности и решения", ["Что мешает и где риски", "Как обойти типичные ошибки", "Что проверить в первую очередь"]),
-        ("Практические шаги", ["С чего начать уже сейчас", "Что подготовить заранее", "Как измерить результат"]),
-        ("Выводы", ["Главная мысль презентации", "Что запомнить слушателям", "Следующий шаг"]),
+        (f"Ключевые факты: {t}", [
+            f"«{t}» — основная тема: главные факты и примеры, которые важно знать.",
+            f"Что именно известно по теме «{t}» и какие цифры это подтверждают.",
+            f"Кто и что влияет на тему «{t}»: ключевые участники, события и сроки.",
+            f"Самый показательный пример по теме «{t}» и почему он важен.",
+            f"Частые заблуждения о теме «{t}» и что говорят факты.",
+            f"Что стоит запомнить о теме «{t}» перед следующим слайдом.",
+        ]),
+        (f"Как это работает: {t}", [
+            f"Основные принципы и механизмы темы «{t}» простыми словами.",
+            f"Из каких этапов или частей состоит «{t}» на практике.",
+            f"Что влияет на результат в теме «{t}» сильнее всего.",
+            f"Как связаны между собой ключевые элементы темы «{t}».",
+            f"Простой пример из жизни, который объясняет «{t}».",
+            f"Что произойдёт, если применять знания о «{t}» неправильно.",
+        ]),
+        (f"Преимущества: {t}", [
+            f"Что даёт тема «{t}» на практике и где польза заметнее всего.",
+            f"Какие задачи помогает решить «{t}» быстрее и проще.",
+            f"Экономия времени, денег или ресурсов благодаря теме «{t}».",
+            f"Рост качества и результата: в чём это выражается.",
+            f"Для кого тема «{t}» особенно полезна и почему.",
+            f"Как измерить пользу от темы «{t}» в цифрах.",
+        ]),
+        (f"Трудности и решения: {t}", [
+            f"Главные трудности и риски, которые связаны с темой «{t}».",
+            f"Типичные ошибки в теме «{t}» и как их не допустить.",
+            f"Что проверить в первую очередь, если что-то пошло не так.",
+            f"Какие решения помогают обойти ограничения темы «{t}».",
+            f"Кого позвать на помощь или где искать данные по «{t}».",
+            f"Как снизить риски и сохранить результат по теме «{t}».",
+        ]),
+        (f"Практические шаги: {t}", [
+            f"С чего начать изучение или применение темы «{t}» уже сейчас.",
+            f"Что подготовить заранее, чтобы тема «{t}» сработала.",
+            f"Первый конкретный шаг по теме «{t}» на этой неделе.",
+            f"Второй шаг: что сделать после первого результата.",
+            f"Как проверить и измерить результат по теме «{t}».",
+            f"Что делать дальше, чтобы закрепить результат.",
+        ]),
+        (f"Выводы: {t}", [
+            f"Главный вывод по теме «{t}»: что именно важно и почему.",
+            f"Ключевой факт о теме «{t}», который стоит запомнить слушателям.",
+            f"Что из темы «{t}» применять сразу, а что изучить позже.",
+            f"Какая цифра или пример по теме «{t}» сильнее всего доказывают мысль.",
+            f"Главный риск темы «{t}» и как его обойти.",
+            f"Следующий шаг по теме «{t}» после этой презентации.",
+        ]),
     ]
     out: list[dict] = []
     i = 0
@@ -7409,7 +7473,7 @@ def _pres_filler_slides(topic: str, need: int, bullets: int) -> list[dict]:
             name = f"{name} {i // len(names) + 1}"
         out.append({
             "title": name,
-            "bullets": [b.format(t=(topic or "")[:60]) for b in bl][:max(2, bullets)],
+            "bullets": [b.format(t=t) for b in bl][:bullets],
             "image_prompt": "",
             "notes": "",
         })
@@ -7420,7 +7484,7 @@ def _pres_filler_slides(topic: str, need: int, bullets: int) -> list[dict]:
 def _normalize_presentation_plan(plan: dict, topic: str, total: int, bullets: int) -> dict:
     total = max(3, min(30, int(total)))
     content = total - 1
-    bullets = max(2, min(8, int(bullets)))
+    bullets = max(PRES_MIN_BULLETS, min(8, int(bullets)))
     plan = plan or {}
     title = _pres_clean_text(plan.get("title"), 140) or _pres_clean_text(topic, 120) or "Презентация"
     subtitle = _pres_clean_text(plan.get("subtitle"), 200)
@@ -7437,10 +7501,10 @@ def _normalize_presentation_plan(plan: dict, topic: str, total: int, bullets: in
             t = ""
         bl: list[str] = []
         for b in (sl.get("bullets") or []):
-            x = _pres_clean_text(b, 180)
+            x = _pres_clean_text(b, 190)
             if x and not _pres_is_service_line(x) and x not in bl:
                 bl.append(x)
-        bl = bl[:max(bullets, 2)]
+        bl = bl[:bullets]
         if not t:
             t = f"Слайд {i + 2}"
         ip = _pres_clean_image_prompt(sl.get("image_prompt"))
@@ -7458,6 +7522,7 @@ def _normalize_presentation_plan(plan: dict, topic: str, total: int, bullets: in
 async def _ai_more_presentation_slides(topic: str, style: str, existing: list[dict],
                                        missing: int, bullets: int) -> list[dict]:
     """Просит ИИ добрать недостающие слайды до нужного количества."""
+    bullets = max(PRES_MIN_BULLETS, int(bullets))
     titles = "; ".join(str(s.get("title") or "") for s in existing)[:700]
     lang = ("Язык текста — русский." if _CYR_RE.search(topic or "")
             else "Language of the text: English.")
@@ -7465,14 +7530,16 @@ async def _ai_more_presentation_slides(topic: str, style: str, existing: list[di
         f"Тема презентации: «{topic}». Стиль: {style}. {lang}\n"
         f"Уже есть слайды: {titles or '(пока нет)'}.\n"
         f"Добавь ровно {missing} новых содержательных слайдов в том же стиле, не повторяй уже готовые.\n"
-        f"На каждом слайде: title (до 70 символов), bullets (от 2 до {bullets} тезисов до 170 символов, "
-        "без markdown и нумерации), image_prompt (4–8 английских слов, конкретная сцена/объект для картинки "
-        "именно этого слайда), notes (1–3 предложения).\n"
+        f"На каждом слайде: title (до 70 символов), bullets — от {PRES_MIN_BULLETS} до {bullets} "
+        "длинных тезисов по 120–180 символов каждый (целые мысли с фактами, цифрами, именами; "
+        "без markdown и нумерации; никаких пустых заголовков вроде «Самое важное» без конкретики), "
+        "image_prompt (4–8 английских слов, конкретная сцена/объект для картинки именно этого слайда), "
+        "notes (1–3 предложения).\n"
         "Верни ТОЛЬКО валидный JSON-массив объектов вида "
         '[{"title": "...", "bullets": ["...", "..."], "image_prompt": "...", "notes": "..."}]'
         f" — ровно {missing} элементов."
     )
-    answer, _err = await ai_ask(query, max_tokens=min(6000, 700 + missing * 260),
+    answer, _err = await ai_ask(query, max_tokens=min(12000, 900 + missing * 800),
                                temperature=0.7, system=PRES_SYSTEM)
     if not answer:
         return []
@@ -7506,9 +7573,90 @@ async def _ai_more_presentation_slides(topic: str, style: str, existing: list[di
     return out[:missing]
 
 
+async def _ai_enrich_presentation_slides(topic: str, style: str, slides: list[dict],
+                                         bullets: int) -> list[dict]:
+    """Дополняет слайды, где меньше 6 длинных тезисов."""
+    bullets = max(PRES_MIN_BULLETS, int(bullets))
+    def _needs_more(s: dict) -> bool:
+        bl = s.get("bullets") or []
+        if len(bl) < PRES_MIN_BULLETS:
+            return True
+        short = sum(1 for b in bl if len(str(b)) < 60)
+        return short >= max(2, len(bl) // 2)
+
+    need_idx = [i for i, s in enumerate(slides)
+                if isinstance(s, dict) and _needs_more(s)]
+    if not need_idx:
+        return slides
+    need = [slides[i] for i in need_idx]
+    lang = ("Язык текста — русский." if _CYR_RE.search(topic or "")
+            else "Language of the text: English.")
+    brief = json.dumps([
+        {"title": str(s.get("title") or "")[:90],
+         "bullets": [str(b)[:190] for b in (s.get("bullets") or [])][:8]}
+        for s in need
+    ], ensure_ascii=False)[:3500]
+    query = (
+        f"Тема презентации: «{topic}». Стиль: {style}. {lang}\n"
+        f"Вот слайды, где не хватает тезисов: {brief}\n"
+        f"Для КАЖДОГО слайда из списка верни полный слайд с теми же title и image_prompt, но с "
+        f"{PRES_MIN_BULLETS}–{bullets} длинными тезисами по 120–180 символов каждый. "
+        "Тезисы конкретные: факты, цифры, имена, даты, примеры, аргументы; не повторяй уже "
+        "написанное и не пиши пустые фразы вроде «это самое важное» без того, что именно важно. "
+        "Если заголовок пустой или общий («Самое важное», «Выводы», «Итоги»), каждый тезис "
+        "должен называть конкретный факт или имя по теме. Без markdown и нумерации.\n"
+        "Верни ТОЛЬКО валидный JSON-массив объектов вида "
+        '[{"title": "...", "bullets": ["..."], "image_prompt": "...", "notes": "..."}]'
+        f" — ровно {len(need)} элементов в том же порядке."
+    )
+    answer, _err = await ai_ask(query, max_tokens=min(12000, 900 + len(need) * 800),
+                               temperature=0.6, system=PRES_SYSTEM)
+    if not answer:
+        return slides
+    t = re.sub(r"```(?:json)?", "", answer, flags=re.IGNORECASE).strip()
+    blobs = []
+    for a, b in (("[", "]"), ("{", "}")):
+        s, e = t.find(a), t.rfind(b)
+        if s >= 0 and e > s:
+            blobs.append(t[s:e + 1])
+    data = None
+    for blob in blobs:
+        data = _pres_json_try(blob)
+        if data is not None:
+            break
+    items = data if isinstance(data, list) else (
+        (data.get("slides") or data.get("слайды")) if isinstance(data, dict) else None)
+    cleaned = []
+    for s in items or []:
+        c = _pres_clean_slide(s)
+        if c:
+            cleaned.append(c)
+    if not cleaned:
+        return slides
+    # сопоставляем по порядку, если количество совпало; иначе по заголовку
+    by_title = {(c.get("title") or "").lower(): c for c in cleaned if c.get("title")}
+    for pos, i in enumerate(need_idx):
+        old = slides[i]
+        cand = cleaned[pos] if len(cleaned) == len(need_idx) else by_title.get(
+            str(old.get("title") or "").lower())
+        if not cand:
+            continue
+        new_b = cand.get("bullets") or []
+        old_b = old.get("bullets") or []
+        if len(new_b) >= max(len(old_b), PRES_MIN_BULLETS):
+            old["bullets"] = new_b[:bullets]
+        elif len(new_b) > len(old_b):
+            old["bullets"] = (old_b + [b for b in new_b if b not in old_b])[:bullets]
+        if not old.get("image_prompt") and cand.get("image_prompt"):
+            old["image_prompt"] = cand["image_prompt"]
+        if not old.get("notes") and cand.get("notes"):
+            old["notes"] = cand["notes"]
+    return slides
+
+
 async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]:
     total = max(3, min(30, int(cfg.get("slides") or 8)))
-    bullets = max(2, min(8, int(cfg.get("bullets") or 4)))
+    bullets = max(PRES_MIN_BULLETS, min(8, int(cfg.get("bullets") or PRES_DEFAULTS["bullets"])))
     style = cfg.get("style") or "деловой"
     content_slides = max(1, total - 1)
     if _CYR_RE.search(topic or ""):
@@ -7523,10 +7671,14 @@ async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]
         f"- {lang_line}\n"
         f"- Стиль: {style}.\n"
         f"- Всего ровно {total} слайдов: 1 титульный + ровно {content_slides} содержательных.\n"
-        "- На каждом содержательном слайде: короткий заголовок (до 70 символов) и от 2 до "
-        f"{bullets} тезисов.\n"
-        "- Тезис — одна законченная мысль, до 170 символов, без markdown и нумерации.\n"
-        "- Тезисы конкретные: цифры, факты, аргументы, а не общие слова.\n"
+        "- На каждом содержательном слайде: короткий заголовок (до 70 символов) и от "
+        f"{PRES_MIN_BULLETS} до {bullets} длинных тезисов.\n"
+        "- Тезис — одна законченная мысль длиной 120–180 символов, без markdown и нумерации. "
+        "Не пиши короткие обрывки из 2–3 слов: нужны полные содержательные строки.\n"
+        "- Тезисы конкретные: цифры, факты, имена, даты, аргументы и примеры, а не общие слова.\n"
+        "- Последний содержательный слайд — конкретные выводы по теме: каждый пункт называет, "
+        "что именно важно и почему, с фактом или цифрой. Пустые заголовки и пункты вроде "
+        "«Самое важное», «Выводы», «Итоги» без конкретики запрещены.\n"
         "- notes — 2–3 предложения о том, что сказать вслух на этом слайде.\n"
         "- image_prompt — ОБЯЗАТЕЛЬНОЕ поле каждого слайда и титульного слайда: 4–8 английских слов, "
         "конкретная сцена, объект или метафора для иллюстрации именно этого слайда (разные для разных слайдов).\n"
@@ -7539,7 +7691,7 @@ async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]
         '{"title": "...", "bullets": ["...", "..."], "image_prompt": "...", "notes": "..."}]}\n'
         f"В массиве slides — ровно {content_slides} содержательных слайдов (без титульного)."
     )
-    max_tokens = min(7000, 1200 + content_slides * 220)
+    max_tokens = min(12000, 2000 + content_slides * 700)
     answer, err = await ai_ask(query, max_tokens=max_tokens, temperature=0.6, system=PRES_SYSTEM)
     if not answer:
         return None, err
@@ -7555,6 +7707,9 @@ async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]
             if extra:
                 have.extend(extra)
                 plan["slides"] = have
+    have2 = [s for s in plan.get("slides") or [] if isinstance(s, dict)]
+    have2 = await _ai_enrich_presentation_slides(topic, style, have2, bullets)
+    plan["slides"] = have2
     plan = _normalize_presentation_plan(plan, topic, total, bullets)
     return plan, ""
 
@@ -7645,83 +7800,189 @@ async def _pres_wikimedia_image(query: str, seed: int, timeout: int = 15) -> Ima
     return None
 
 
-async def _pres_download_image(prompt: str, seed: int, timeout: int = 35) -> Image.Image | None:
+async def _pres_gemini_image(prompt: str, timeout: int = 25) -> Image.Image | None:
+    """Генерация картинки через Gemini image-модель (если есть квота)."""
+    if not GEMINI_KEYS or not PRES_GEMINI_IMAGE_MODELS:
+        return None
+    import base64
+    full = ("Generate a high-quality 16:9 horizontal photograph or realistic illustration "
+            f"for a presentation slide. No text, no letters, no words, no watermark. Scene: {prompt}")
+    payload = {
+        "contents": [{"parts": [{"text": full}]}],
+        "generationConfig": {"responseModalities": ["IMAGE"]},
+    }
+    for api_key in GEMINI_KEYS:
+        for model in PRES_GEMINI_IMAGE_MODELS:
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    async with sess.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        params={"key": api_key}, json=payload,
+                        headers={"Content-Type": "application/json"},
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        if resp.status != 200:
+                            await resp.read()
+                            continue
+                        data = await resp.json(content_type=None)
+                for cand in (data.get("candidates") or []):
+                    for part in ((cand.get("content") or {}).get("parts") or []):
+                        inl = part.get("inlineData") or part.get("inline_data")
+                        b64 = (inl or {}).get("data")
+                        if not b64:
+                            continue
+                        raw = base64.b64decode(b64)
+                        if len(raw) < 2000:
+                            continue
+                        img = Image.open(BytesIO(raw)).convert("RGB")
+                        img.load()
+                        if img.width < 400 or img.height < 250:
+                            continue
+                        return img
+            except Exception as e:
+                log.info("presentation gemini image failed (%s): %s", model, str(e)[:100])
+    return None
+
+
+async def _pres_hf_image(prompt: str, seed: int, timeout: int = 60) -> Image.Image | None:
+    """Генерация картинки через FLUX.1-schnell (публичный Hugging Face Space)."""
+    if not PRES_HF_SPACE:
+        return None
+    full = (f"{prompt}. High quality, clean, 16:9 wide composition, "
+            "photorealistic or detailed digital illustration, no text, no letters, no watermark")
+    space = PRES_HF_SPACE.strip("/")
+    base = f"https://{space}.hf.space/gradio_api/call/infer"
+    payload = {"data": [full, int(seed) % 2147483647, False, 1024, 576, 4]}
+    headers = {"User-Agent": "SaveModBot/1.0 (Telegram bot; https://t.me/tr5plbot)"}
+    for attempt in range(2):
+        try:
+            async with aiohttp.ClientSession(headers=headers) as sess:
+                async with sess.post(base, json=payload,
+                                     timeout=aiohttp.ClientTimeout(total=min(timeout, 35))) as resp:
+                    if resp.status != 200:
+                        log.info("presentation HF image submit failed: %s", resp.status)
+                        await asyncio.sleep(1.5)
+                        continue
+                    call = await resp.json(content_type=None)
+                event_id = str((call or {}).get("event_id") or "")
+                if not event_id:
+                    log.info("presentation HF image: no event_id")
+                    await asyncio.sleep(1.5)
+                    continue
+                async with sess.get(f"{base}/{event_id}",
+                                    timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    if resp.status != 200:
+                        log.info("presentation HF image event failed: %s", resp.status)
+                        await asyncio.sleep(1.5)
+                        continue
+                    sse = await resp.text()
+                url = ""
+                for line in sse.splitlines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if not chunk or chunk == "null":
+                        continue
+                    try:
+                        data = json.loads(chunk)
+                    except Exception:
+                        continue
+                    items = data if isinstance(data, list) else [data]
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        u = item.get("url")
+                        if not u and isinstance(item.get("image"), dict):
+                            u = item["image"].get("url")
+                        if u and str(u).startswith("http"):
+                            url = str(u)
+                if not url:
+                    log.info("presentation HF image: no url in SSE: %s", sse[:120].replace("\n", " "))
+                    await asyncio.sleep(1.5)
+                    continue
+                async with sess.get(url, timeout=aiohttp.ClientTimeout(total=min(timeout, 30))) as resp:
+                    if resp.status != 200:
+                        log.info("presentation HF image download failed: %s", resp.status)
+                        await asyncio.sleep(1.5)
+                        continue
+                    raw = await resp.read()
+            if len(raw) < 3000:
+                log.info("presentation HF image too small: %s bytes", len(raw))
+                await asyncio.sleep(1.5)
+                continue
+            img = Image.open(BytesIO(raw)).convert("RGB")
+            img.load()
+            if img.width < 500 or img.height < 300:
+                continue
+            return img
+        except Exception as e:
+            log.info("presentation HF image failed (attempt %s): %s", attempt + 1, str(e)[:120])
+            await asyncio.sleep(1.5)
+    return None
+
+
+async def _pres_ovh_image(prompt: str, seed: int, timeout: int = 45) -> Image.Image | None:
+    """SDXL через OVHcloud AI Endpoints (бесплатно, 2 запроса в минуту)."""
+    global _PRES_OVH_LAST
+    if not PRES_OVH_IMAGE_URL:
+        return None
+    full = (f"{prompt}, high quality, detailed, wide composition, no text, no letters, no watermark")
+    payload = {
+        "prompt": full,
+        "negative_prompt": "text, letters, words, watermark, logo, blurry, low quality, deformed, extra limbs",
+    }
+    token = os.getenv("OVH_AI_ENDPOINTS_ACCESS_TOKEN", "").strip()
+    headers = {"Content-Type": "application/json", "accept": "application/octet-stream"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    async with _PRES_OVH_LOCK:
+        wait = _PRES_OVH_LAST + 31.0 - time.monotonic()
+        if wait > 40:
+            log.info("presentation OVH image skipped: rate limit")
+            return None
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _PRES_OVH_LAST = time.monotonic()
+        try:
+            async with aiohttp.ClientSession() as sess:
+                async with sess.post(PRES_OVH_IMAGE_URL, json=payload, headers=headers,
+                                     timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    if resp.status != 200:
+                        log.info("presentation OVH image failed: %s", resp.status)
+                        return None
+                    raw = await resp.read()
+            if len(raw) < 3000:
+                return None
+            img = Image.open(BytesIO(raw)).convert("RGB")
+            img.load()
+            if img.width < 400 or img.height < 400:
+                return None
+            return img
+        except Exception as e:
+            log.info("presentation OVH image failed: %s", str(e)[:120])
+            return None
+
+
+async def _pres_download_image(prompt: str, seed: int, timeout: int = 60) -> Image.Image | None:
+    """Викимедиа → ИИ-генерация. Локальную абстракцию НИКОГДА не рисуем."""
     if not prompt:
         return None
-    return await _pres_wikimedia_image(prompt, seed, timeout=min(timeout, 20))
-
-
-def _pres_make_art(seed: int, theme: dict, style: str = "") -> Image.Image:
-    """Локальная абстрактная иллюстрация — запас, если фото не нашлось."""
-    import colorsys
-    W, H = 1024, 576
-    rnd = random.Random(int(seed) * 7919 + 17)
-    accent = theme.get("accent") or (37, 99, 235)
-    bg = theme.get("bg") or (250, 250, 252)
-    dark = sum(bg) < 300
-    hue_a = colorsys.rgb_to_hsv(*(c / 255 for c in accent))[0]
-    hue_b = (hue_a + rnd.uniform(0.08, 0.22)) % 1.0
-
-    def hsv(h: float, s: float, v: float) -> tuple[int, int, int]:
-        r, g, b = colorsys.hsv_to_rgb(h % 1.0, s, v)
-        return int(r * 255), int(g * 255), int(b * 255)
-
-    if dark:
-        c1, c2 = hsv(hue_a, 0.62, 0.30), hsv(hue_b, 0.55, 0.12)
-        shapes = [hsv(hue_a, 0.55, 0.58), hsv(hue_b, 0.50, 0.66), hsv((hue_a + 0.5) % 1, 0.45, 0.52)]
-    else:
-        c1, c2 = hsv(hue_a, 0.36, 0.97), hsv(hue_b, 0.45, 0.88)
-        shapes = [hsv(hue_a, 0.62, 0.74), hsv(hue_b, 0.55, 0.82), hsv((hue_a + 0.5) % 1, 0.42, 0.72)]
-    small = Image.new("RGB", (64, 36))
-    sp = small.load()
-    for y in range(36):
-        for x in range(64):
-            t = x / 63 * 0.65 + y / 35 * 0.35
-            t = t * t * (3 - 2 * t)
-            sp[x, y] = (int(c1[0] + (c2[0] - c1[0]) * t),
-                        int(c1[1] + (c2[1] - c1[1]) * t),
-                        int(c1[2] + (c2[2] - c1[2]) * t))
-    base = small.resize((W, H), Image.BICUBIC)
-
-    # мягкие цветные пятна (рисуем в малом размере и растягиваем — получается блюр)
-    soft = Image.new("RGBA", (128, 72), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(soft)
-    n_blobs = 3 if "минимал" in (style or "") else rnd.randint(5, 7)
-    for _ in range(n_blobs):
-        cx, cy = rnd.randint(-10, 138), rnd.randint(-10, 82)
-        r = rnd.randint(26, 58)
-        col = rnd.choice(shapes)
-        al = rnd.randint(45, 105)
-        sd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*col, al))
-    blo = soft.resize((W, H), Image.BICUBIC)
-
-    # чёткие геометрические детали
-    sharp = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(sharp)
-    line_col = (*shapes[0], 90)
-    for i in range(rnd.randint(3, 5)):
-        x0 = rnd.randint(-100, W - 100)
-        step = rnd.randint(26, 44)
-        width = rnd.randint(1, 3)
-        for k in range(rnd.randint(4, 8)):
-            d.line([(x0 + k * step, -10), (x0 + k * step + 180, H + 10)], fill=(*line_col[:3], 40), width=width)
-    for i in range(rnd.randint(2, 3)):
-        cx, cy = rnd.randint(200, W - 200), rnd.randint(120, H - 120)
-        for k in range(3):
-            r = 90 + k * 38 + i * 12
-            d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*shapes[1], 90 - k * 18), width=rnd.randint(2, 4))
-    for i in range(rnd.randint(3, 5)):
-        cx, cy = rnd.randint(60, W - 180), rnd.randint(60, H - 120)
-        s = rnd.randint(14, 34)
-        col = rnd.choice(shapes)
-        if i % 2 == 0:
-            d.ellipse([cx - s, cy - s, cx + s, cy + s], fill=(*col, rnd.randint(110, 170)))
-        else:
-            d.rounded_rectangle([cx - s, cy - s, cx + s, cy + s], radius=s // 3,
-                                outline=(*col, 150), width=rnd.randint(3, 6))
-    out = Image.alpha_composite(base.convert("RGBA"), blo)
-    out = Image.alpha_composite(out, sharp)
-    return out.convert("RGB")
+    img = await _pres_wikimedia_image(prompt, seed, timeout=min(timeout, 20))
+    if img is not None:
+        return img
+    img = await _pres_gemini_image(prompt, timeout=25)
+    if img is not None:
+        log.info("presentation image: generated by Gemini")
+        return img
+    img = await _pres_hf_image(prompt, seed, timeout=60)
+    if img is not None:
+        log.info("presentation image: generated by FLUX")
+        return img
+    img = await _pres_ovh_image(prompt, seed, timeout=45)
+    if img is not None:
+        log.info("presentation image: generated by OVH SDXL")
+    return img
 
 
 def _fit_cover(img: Image.Image, w: int, h: int) -> Image.Image:
@@ -7845,23 +8106,33 @@ def _build_pptx(plan: dict, cfg: dict, images: list) -> bytes:
         s = prs.slides.add_slide(blank)
         set_bg(s, theme["bg"])
         add_rect(s, 0, 0, prs.slide_width, Inches(0.12), theme["accent"])
-        add_text(s, sl.get("title") or f"Слайд {idx + 1}", Inches(0.6), Inches(0.42),
-                 prs.slide_width - Inches(1.2), Inches(1.0), 30, theme["text"], True)
+        title_txt = sl.get("title") or f"Слайд {idx + 1}"
+        add_text(s, title_txt, Inches(0.6), Inches(0.42),
+                 prs.slide_width - Inches(1.2), Inches(1.0),
+                 30 if len(title_txt) <= 56 else 24, theme["text"], True)
         add_rect(s, Inches(0.65), Inches(1.42), Inches(1.2), Inches(0.06), theme["accent"])
         img = images[idx] if idx < len(images) else None
         if not cfg.get("images"):
             img = None
-        body_w = Inches(6.8) if img is not None else prs.slide_width - Inches(1.2)
-        tb = s.shapes.add_textbox(Inches(0.65), Inches(1.8), body_w, Inches(5.0))
+        body_w_in = 6.8 if img is not None else 12.13
+        bullets = sl.get("bullets") or []
+        b_size = 11
+        for cand in (20, 19, 18, 17, 16, 15, 14, 13, 12, 11):
+            cpl = max(14, int(body_w_in * 72 / (cand * 0.55)))
+            lines = sum(max(1, -(-len(str(b)) // cpl)) for b in bullets)
+            need_h = lines * cand * 1.22 / 72 + max(0, len(bullets) - 1) * 6 / 72
+            b_size = cand
+            if need_h <= 5.05:
+                break
+        tb = s.shapes.add_textbox(Inches(0.65), Inches(1.85), Inches(body_w_in), Inches(5.1))
         tf = tb.text_frame
         tf.word_wrap = True
-        bullets = sl.get("bullets") or []
         for i, b in enumerate(bullets):
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-            p.space_after = Pt(10)
+            p.space_after = Pt(max(3, b_size // 3))
             r = p.add_run()
             r.text = "• " + str(b)
-            r.font.size = Pt(20)
+            r.font.size = Pt(b_size)
             r.font.color.rgb = rgb(theme["text"])
             r.font.name = "Calibri"
         if img is not None:
@@ -7922,15 +8193,31 @@ def _build_pdf(plan: dict, cfg: dict, images: list) -> bytes:
         if not cfg.get("images"):
             img = None
         text_w = 640 if img is not None else W - 110
-        for b in sl.get("bullets") or []:
+        bullets = sl.get("bullets") or []
+        avail_h = max(80, (H - 45) - y)
+        f_b, b_size, line_h = _pres_font(13), 13, 18
+        for cand in (23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13):
+            f_try = _pres_font(cand)
+            total_lines = 0
+            for b in bullets:
+                total_lines += len(_wrap_text(d, "• " + str(b), f_try, text_w))
+            lh = int(cand * 1.38)
+            gap_try = max(6, cand // 2)
+            total_h = total_lines * lh + max(0, len(bullets) - 1) * gap_try
+            if total_h <= avail_h:
+                f_b, b_size, line_h = f_try, cand, lh
+                break
+        gap = max(6, b_size // 2)
+        indent = int(b_size * 1.05)
+        for b in bullets:
             lines = _wrap_text(d, "• " + str(b), f_b, text_w)
             for j, line in enumerate(lines):
-                if y > H - 55:
+                if y > H - 40:
                     break
-                d.text((62 if j == 0 else 86, y), line, font=f_b, fill=theme["text"])
-                y += 32
-            y += 12
-            if y > H - 55:
+                d.text((62 if j == 0 else 62 + indent, y), line, font=f_b, fill=theme["text"])
+                y += line_h
+            y += gap
+            if y > H - 40:
                 break
         paste_img(im, img, 730, 120, 490, 500)
         d.text((W - 60, H - 34), str(idx + 1), font=f_num, fill=theme["muted"])
@@ -7951,21 +8238,14 @@ async def make_presentation(topic: str, cfg: dict) -> tuple[bytes | None, str, d
     slides = plan.get("slides") or []
     images: list = [None] * (len(slides) + 1)
     if cfg.get("images") and fmt != "txt":
-        theme = PRES_THEMES.get(str(cfg.get("theme") or "light"), PRES_THEMES["light"])
-        style = str(cfg.get("style") or "")
         prompts = [plan.get("image_prompt") or plan.get("title") or topic]
         for sl in slides:
             prompts.append(sl.get("image_prompt") or sl.get("title") or topic)
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(3)
 
         async def _fetch(i: int, p: str):
             async with sem:
                 img = await _pres_download_image(p, seed=1000 + i)
-            if img is None:
-                try:
-                    img = await asyncio.to_thread(_pres_make_art, 1000 + i, theme, style)
-                except Exception as e:
-                    log.info("presentation art failed: %s", str(e)[:100])
             return i, img
 
         raw = await asyncio.gather(*[_fetch(i, p) for i, p in enumerate(prompts)],

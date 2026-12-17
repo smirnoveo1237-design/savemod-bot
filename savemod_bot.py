@@ -6345,15 +6345,17 @@ async def _discover_models(base: str, key: str) -> list[str]:
 
 
 async def _chat_once(base: str, key: str, model: str,
-                     query: str) -> tuple[str | None, str, bool]:
+                     query: str, max_tokens: int | None = None,
+                     temperature: float | None = None,
+                     system: str | None = None) -> tuple[str | None, str, bool]:
     """Один запрос. Возвращает (ответ, ошибка, пробовать_ли_следующую_модель)."""
     payload = {
         "messages": [
-            {"role": "system", "content": AI_SYSTEM},
+            {"role": "system", "content": system or AI_SYSTEM},
             {"role": "user", "content": query},
         ],
-        "temperature": 0.7,
-        "max_tokens": 900,
+        "temperature": 0.7 if temperature is None else temperature,
+        "max_tokens": int(max_tokens or 900),
     }
     if model:
         payload["model"] = model
@@ -6400,7 +6402,10 @@ async def _chat_once(base: str, key: str, model: str,
 
 async def _openai_compat(provider: dict, query: str,
                          max_models: int = 6,
-                         only_model: str | None = None) -> tuple[str | None, str]:
+                         only_model: str | None = None,
+                         max_tokens: int | None = None,
+                         temperature: float | None = None,
+                         system: str | None = None) -> tuple[str | None, str]:
     """Запрос к OpenAI-совместимому API: перебирает ключи и модели."""
     base = provider.get("base", "")
     keys = provider.get("keys") or []
@@ -6420,7 +6425,10 @@ async def _openai_compat(provider: dict, query: str,
     errors: list[str] = []
     for key in keys:
         for model in models[:max_models]:
-            text, err, try_next = await _chat_once(base, key, model, query)
+            text, err, try_next = await _chat_once(
+                base, key, model, query,
+                max_tokens=max_tokens, temperature=temperature, system=system,
+            )
             if text:
                 return text, ""
             if err:
@@ -6430,11 +6438,21 @@ async def _openai_compat(provider: dict, query: str,
     return None, (errors[-1] if errors else f"{provider['name']}: нет ответа")
 
 
-async def _pollinations(query: str) -> tuple[str | None, str]:
+async def _pollinations(query: str, max_tokens: int | None = None,
+                        temperature: float | None = None,
+                        system: str | None = None) -> tuple[str | None, str]:
     """Pollinations.ai — бесплатно и без ключа. Лимит: 1 ответ / 30 сек на IP,
     поэтому при 402 ждём и повторяем."""
     url = "https://text.pollinations.ai/openai"
-    payload = {"model": "openai", "messages": [{"role": "user", "content": query}]}
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": query})
+    payload = {"model": "openai", "messages": messages}
+    if max_tokens:
+        payload["max_tokens"] = int(max_tokens)
+    if temperature is not None:
+        payload["temperature"] = temperature
     for attempt in range(3):
         try:
             async with aiohttp.ClientSession() as session:
@@ -6460,14 +6478,23 @@ async def _pollinations(query: str) -> tuple[str | None, str]:
     return None, "Pollinations: лимит исчерпан, попробуй позже"
 
 
-async def _gemini(query: str, only_model: str | None = None) -> tuple[str | None, str]:
+async def _gemini(query: str, only_model: str | None = None,
+                  max_tokens: int | None = None,
+                  temperature: float | None = None,
+                  system: str | None = None) -> tuple[str | None, str]:
     """Google Gemini — если доступен из региона. Перебирает ключи и модели."""
     if not GEMINI_KEYS:
         return None, ""
     last_error = "Неизвестная ошибка"
+    sys_text = system or AI_SYSTEM
+    prompt_text = f"{sys_text}\n\nВопрос: {query}" if not system else f"{sys_text}\n\n{query}"
     payload = {
-        "contents": [{"parts": [{"text": f"{AI_SYSTEM}\n\nВопрос: {query}"}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800, "topP": 0.95},
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "temperature": 0.7 if temperature is None else temperature,
+            "maxOutputTokens": int(max_tokens or 800),
+            "topP": 0.95,
+        },
     }
     models = [only_model] if only_model else GEMINI_MODELS
     for api_key in GEMINI_KEYS:
@@ -6638,20 +6665,29 @@ def ai_chain_report() -> str:
     return "\n".join(lines)
 
 
-async def _ai_chain_step(step: dict, query: str) -> tuple[str | None, str]:
+async def _ai_chain_step(step: dict, query: str, max_tokens: int | None = None,
+                        temperature: float | None = None,
+                        system: str | None = None) -> tuple[str | None, str]:
     key = (step.get("provider") or "").strip()
     model = (step.get("model") or "").strip()
     if key == "gemini":
-        return await _gemini(query, only_model=model or None)
+        return await _gemini(query, only_model=model or None, max_tokens=max_tokens,
+                             temperature=temperature, system=system)
     if key == "pollinations":
-        return await _pollinations(query)
+        return await _pollinations(query, max_tokens=max_tokens,
+                                   temperature=temperature, system=system)
     p = ai_provider_by_key(key)
     if not p:
         return None, f"неизвестный провайдер {key}"
-    return await _openai_compat(p, query, only_model=model or None)
+    return await _openai_compat(p, query, only_model=model or None,
+                                max_tokens=max_tokens, temperature=temperature,
+                                system=system)
 
 
-async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, str]:
+async def ai_ask(query: str, prefer_quality: bool = False,
+                 max_tokens: int | None = None,
+                 temperature: float | None = None,
+                 system: str | None = None) -> tuple[str | None, str]:
     """Возвращает (ответ, ошибка). Идёт по настроенному порядку моделей
     (.aimodels), пока одна не ответит. Порядок один для всех AI-задач."""
     del prefer_quality  # порядок теперь задаёт цепочка .aimodels
@@ -6660,7 +6696,8 @@ async def ai_ask(query: str, prefer_quality: bool = False) -> tuple[str | None, 
         key = (step.get("provider") or "").strip()
         if not key or not ai_provider_available(key):
             continue
-        answer, err = await _ai_chain_step(step, query)
+        answer, err = await _ai_chain_step(step, query, max_tokens=max_tokens,
+                                           temperature=temperature, system=system)
         if answer:
             return answer, ""
         if err:
@@ -7143,54 +7180,197 @@ def _pres_font(size: int, bold: bool = False):
             return ImageFont.load_default()
 
 
+PRES_SYSTEM = (
+    "Ты — составитель презентаций. Ты отдаёшь строго валидный JSON, без markdown, "
+    "без комментариев и без эмодзи. Никогда не пиши в тексте слайдов служебные поля "
+    "(image_prompt, notes, bullets, title) и JSON-разметку."
+)
+_PRES_SERVICE_MARKERS = (
+    "image_prompt", "image prompt", "промпт для картинки", "prompt for image",
+    '"title"', '"bullets"', '"notes"', '"slides"', '"subtitle"',
+)
+_PRES_BAD_TITLE = (
+    "logo", "icon", "diagram", "diagramma", "scheme", "map", "chart", "graph",
+    "flag", "coat of arms", "stamp", "coin", "banknote", "poster", "screenshot",
+    "newspaper", "magazine", "book", "page", "scan", "patent", "document",
+    "manuscript", "cover", "clipart", "svg", "герб", "флаг", "логотип",
+    "схема", "диаграмма", "карта", "график", "марка", "монета",
+)
+
+
+def _pres_clean_text(value, limit: int = 0) -> str:
+    """Убирает markdown-символы и служебный мусор из текста слайда."""
+    text = str(value or "").replace("\u00a0", " ")
+    text = re.sub(r"```[A-Za-z0-9_-]*", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"[*_`#>]+", "", text)
+    text = re.sub(r"^\s*(?:[-•·–—]+|\d+[.)])\s*", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" \"'«»")
+    if limit and len(text) > limit:
+        text = text[:limit].rstrip(" ,;:.-—") + "…"
+    return text
+
+
+def _pres_is_service_line(text: str) -> bool:
+    low = (text or "").lower()
+    if any(m in low for m in _PRES_SERVICE_MARKERS):
+        return True
+    packed = re.sub(r"[\s_`*:;]+", "", low)
+    if any(m in packed for m in ("imageprompt", "promptforimage", "промптдлякартинки",
+                                  '"title"', '"bullets"', '"notes"', '"slides"')):
+        return True
+    if any(ch in low for ch in "{}[]"):
+        return True
+    stripped = low.strip()
+    if stripped.startswith("```"):
+        return True
+    return False
+
+
+def _pres_clean_image_prompt(value) -> str:
+    if isinstance(value, list):
+        value = ", ".join(str(x) for x in value if x)
+    text = str(value or "").strip()
+    text = re.sub(r"^.*?image[_ ]?prompt\s*[:=]\s*", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = _pres_clean_text(text, 200)
+    if not text or _pres_is_service_line(text):
+        return ""
+    return text
+
+
+def _pres_clean_slide(s) -> dict | None:
+    if not isinstance(s, dict):
+        return None
+    title = _pres_clean_text(s.get("title") or s.get("heading") or s.get("заголовок"), 90)
+    if _pres_is_service_line(title):
+        title = ""
+    bl = s.get("bullets")
+    if bl is None:
+        bl = s.get("points") or s.get("items") or s.get("текст") or s.get("content")
+    if isinstance(bl, str):
+        bl = re.split(r"[\n;]+", bl)
+    if not isinstance(bl, list):
+        bl = []
+    bullets: list[str] = []
+    for b in bl:
+        t = _pres_clean_text(b, 180)
+        if not t or _pres_is_service_line(t):
+            continue
+        if t in bullets:
+            continue
+        bullets.append(t)
+    notes_raw = s.get("notes") or s.get("speaker_notes") or s.get("заметки")
+    if isinstance(notes_raw, list):
+        notes_raw = " ".join(str(x) for x in notes_raw if x)
+    notes = _pres_clean_text(notes_raw, 900) if notes_raw else ""
+    if _pres_is_service_line(notes):
+        notes = ""
+    if not title and not bullets:
+        return None
+    return {
+        "title": title,
+        "bullets": bullets[:8],
+        "image_prompt": _pres_clean_image_prompt(s.get("image_prompt") or s.get("image") or s.get("picture")),
+        "notes": notes,
+    }
+
+
+def _pres_json_try(raw: str):
+    """Пытается разобрать JSON, в том числе обрезанный по лимиту токенов."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    candidates = [s]
+    # отрезаем всё после последних закрытых объектов и закрываем скобки
+    positions = [m.start() for m in re.finditer(r"\}", s)]
+    for pos in reversed(positions[-6:]):
+        piece = s[:pos + 1].rstrip().rstrip(",")
+        stack: list[str] = []
+        in_str = False
+        esc = False
+        for ch in piece:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append(ch)
+            elif ch in "}]":
+                if stack:
+                    stack.pop()
+        if in_str:
+            continue
+        closers = "".join("}" if x == "{" else "]" for x in reversed(stack))
+        candidates.append(piece + closers)
+    for cand in candidates:
+        for variant in (cand, cand.replace("“", '"').replace("”", '"').replace("’", "'"),
+                        re.sub(r",\s*([}\]])$", r"\1", cand)):
+            try:
+                return json.loads(variant)
+            except Exception:
+                continue
+    return None
+
+
 def _parse_presentation_json(answer: str) -> dict | None:
     text = (answer or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
     start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
+    data = None
+    if start >= 0 and end > start:
+        data = _pres_json_try(text[start:end + 1])
+    if data is None and start >= 0:
+        data = _pres_json_try(text[start:])
+    if data is None and text.startswith("["):
+        arr = _pres_json_try(text)
+        if isinstance(arr, list):
+            data = {"slides": arr}
+    if isinstance(data, list):
+        data = {"slides": data}
+    if not isinstance(data, dict):
         return None
-    raw = text[start:end + 1]
-    try:
-        data = json.loads(raw)
-    except Exception:
-        try:
-            data = json.loads(raw.replace("“", '"').replace("”", '"'))
-        except Exception:
-            return None
-    if not isinstance(data, dict) or not isinstance(data.get("slides"), list):
+    raw_slides = data.get("slides") or data.get("слайды") or data.get("content")
+    if not isinstance(raw_slides, list):
         return None
     slides: list[dict] = []
-    for s in data["slides"]:
-        if not isinstance(s, dict):
-            continue
-        ttl = str(s.get("title") or "").strip()
-        bl = s.get("bullets")
-        if isinstance(bl, str):
-            bl = [bl]
-        if not isinstance(bl, list):
-            bl = []
-        bl = [str(b).strip() for b in bl if str(b).strip()]
-        if not ttl and not bl:
-            continue
-        slides.append({
-            "title": ttl[:120],
-            "bullets": bl[:10],
-            "image_prompt": str(s.get("image_prompt") or "").strip()[:300],
-            "notes": str(s.get("notes") or "").strip()[:1200],
-        })
+    for s in raw_slides:
+        cleaned = _pres_clean_slide(s)
+        if cleaned:
+            slides.append(cleaned)
     if not slides:
         return None
+    title = _pres_clean_text(data.get("title"), 140)
+    if _pres_is_service_line(title):
+        title = ""
+    subtitle = _pres_clean_text(data.get("subtitle"), 200)
+    if _pres_is_service_line(subtitle):
+        subtitle = ""
     return {
-        "title": str(data.get("title") or "").strip()[:140],
-        "subtitle": str(data.get("subtitle") or "").strip()[:200],
-        "image_prompt": str(data.get("image_prompt") or "").strip()[:300],
+        "title": title,
+        "subtitle": subtitle,
+        "image_prompt": _pres_clean_image_prompt(data.get("image_prompt")),
         "slides": slides,
     }
 
 
 def _fallback_presentation_plan(topic: str, answer: str, total: int, bullets: int) -> dict:
-    lines = [ln.strip(" -•*\t") for ln in (answer or "").splitlines() if ln.strip()]
-    lines = [ln for ln in lines if len(ln) > 2][:max(bullets, 6) * max(1, total - 1)]
+    lines: list[str] = []
+    for ln in (answer or "").splitlines():
+        raw = ln.strip()
+        if not raw:
+            continue
+        if _pres_is_service_line(raw) or '"' in raw or "{" in raw or "}" in raw:
+            continue
+        t = _pres_clean_text(raw, 180)
+        if len(t) > 2 and not _pres_is_service_line(t):
+            lines.append(t)
+    lines = lines[:max(bullets, 6) * max(1, total - 1)]
     slides: list[dict] = []
     per = max(1, bullets)
     for i in range(0, len(lines), per):
@@ -7209,7 +7389,121 @@ def _fallback_presentation_plan(topic: str, answer: str, total: int, bullets: in
             "image_prompt": "",
             "notes": "",
         }]
-    return {"title": topic[:120], "subtitle": "Сгенерировано ИИ", "image_prompt": "", "slides": slides}
+    return {"title": topic[:120], "subtitle": "", "image_prompt": "", "slides": slides}
+
+
+def _pres_filler_slides(topic: str, need: int, bullets: int) -> list[dict]:
+    names = [
+        ("Ключевые факты", ["Коротко о главном по теме «{t}»", "Важные цифры и примеры", "Что стоит запомнить"]),
+        ("Как это работает", ["Основные принципы и механизмы", "Что влияет на результат", "Простой пример из практики"]),
+        ("Преимущества", ["Что даёт тема «{t}» на практике", "Экономия времени и ресурсов", "Рост качества и результата"]),
+        ("Трудности и решения", ["Что мешает и где риски", "Как обойти типичные ошибки", "Что проверить в первую очередь"]),
+        ("Практические шаги", ["С чего начать уже сейчас", "Что подготовить заранее", "Как измерить результат"]),
+        ("Выводы", ["Главная мысль презентации", "Что запомнить слушателям", "Следующий шаг"]),
+    ]
+    out: list[dict] = []
+    i = 0
+    while len(out) < need:
+        name, bl = names[i % len(names)]
+        if i >= len(names):
+            name = f"{name} {i // len(names) + 1}"
+        out.append({
+            "title": name,
+            "bullets": [b.format(t=(topic or "")[:60]) for b in bl][:max(2, bullets)],
+            "image_prompt": "",
+            "notes": "",
+        })
+        i += 1
+    return out[:need]
+
+
+def _normalize_presentation_plan(plan: dict, topic: str, total: int, bullets: int) -> dict:
+    total = max(3, min(30, int(total)))
+    content = total - 1
+    bullets = max(2, min(8, int(bullets)))
+    plan = plan or {}
+    title = _pres_clean_text(plan.get("title"), 140) or _pres_clean_text(topic, 120) or "Презентация"
+    subtitle = _pres_clean_text(plan.get("subtitle"), 200)
+    if _pres_is_service_line(subtitle):
+        subtitle = ""
+    cover_prompt = _pres_clean_image_prompt(plan.get("image_prompt"))
+    slides = [s for s in (plan.get("slides") or []) if isinstance(s, dict)][:content]
+    if len(slides) < content:
+        slides.extend(_pres_filler_slides(topic, content - len(slides), bullets))
+    fixed: list[dict] = []
+    for i, sl in enumerate(slides):
+        t = _pres_clean_text(sl.get("title"), 90)
+        if _pres_is_service_line(t):
+            t = ""
+        bl: list[str] = []
+        for b in (sl.get("bullets") or []):
+            x = _pres_clean_text(b, 180)
+            if x and not _pres_is_service_line(x) and x not in bl:
+                bl.append(x)
+        bl = bl[:max(bullets, 2)]
+        if not t:
+            t = f"Слайд {i + 2}"
+        ip = _pres_clean_image_prompt(sl.get("image_prompt"))
+        if not ip:
+            ip = cover_prompt or _pres_clean_text(f"{topic} {t}", 120)
+        nt = _pres_clean_text(sl.get("notes"), 900) if sl.get("notes") else ""
+        if _pres_is_service_line(nt):
+            nt = ""
+        fixed.append({"title": t, "bullets": bl, "image_prompt": ip, "notes": nt})
+    if not cover_prompt:
+        cover_prompt = _pres_clean_text(topic, 120)
+    return {"title": title, "subtitle": subtitle, "image_prompt": cover_prompt, "slides": fixed}
+
+
+async def _ai_more_presentation_slides(topic: str, style: str, existing: list[dict],
+                                       missing: int, bullets: int) -> list[dict]:
+    """Просит ИИ добрать недостающие слайды до нужного количества."""
+    titles = "; ".join(str(s.get("title") or "") for s in existing)[:700]
+    lang = ("Язык текста — русский." if _CYR_RE.search(topic or "")
+            else "Language of the text: English.")
+    query = (
+        f"Тема презентации: «{topic}». Стиль: {style}. {lang}\n"
+        f"Уже есть слайды: {titles or '(пока нет)'}.\n"
+        f"Добавь ровно {missing} новых содержательных слайдов в том же стиле, не повторяй уже готовые.\n"
+        f"На каждом слайде: title (до 70 символов), bullets (от 2 до {bullets} тезисов до 170 символов, "
+        "без markdown и нумерации), image_prompt (4–8 английских слов, конкретная сцена/объект для картинки "
+        "именно этого слайда), notes (1–3 предложения).\n"
+        "Верни ТОЛЬКО валидный JSON-массив объектов вида "
+        '[{"title": "...", "bullets": ["...", "..."], "image_prompt": "...", "notes": "..."}]'
+        f" — ровно {missing} элементов."
+    )
+    answer, _err = await ai_ask(query, max_tokens=min(6000, 700 + missing * 260),
+                               temperature=0.7, system=PRES_SYSTEM)
+    if not answer:
+        return []
+    t = re.sub(r"```(?:json)?", "", answer, flags=re.IGNORECASE).strip()
+    blobs = []
+    for a, b in (("[", "]"), ("{", "}")):
+        s, e = t.find(a), t.rfind(b)
+        if s >= 0 and e > s:
+            blobs.append(t[s:e + 1])
+    data = None
+    for blob in blobs:
+        data = _pres_json_try(blob)
+        if data is not None:
+            break
+    items = None
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("slides") or data.get("слайды")
+    out: list[dict] = []
+    seen = {str(x.get("title") or "").lower() for x in existing}
+    for s in items or []:
+        c = _pres_clean_slide(s)
+        if not c:
+            continue
+        key = (c.get("title") or "").lower()
+        if key and key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+    return out[:missing]
 
 
 async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]:
@@ -7217,47 +7511,217 @@ async def ai_presentation_plan(topic: str, cfg: dict) -> tuple[dict | None, str]
     bullets = max(2, min(8, int(cfg.get("bullets") or 4)))
     style = cfg.get("style") or "деловой"
     content_slides = max(1, total - 1)
+    if _CYR_RE.search(topic or ""):
+        lang_line = ("Язык ВСЕГО текста презентации (title, subtitle, слайды, заметки) — русский. "
+                     "Ни одного английского слова в тексте слайдов (кроме имён и терминов).")
+    else:
+        lang_line = ("Language of the whole deck (title, subtitle, slides, notes): English. "
+                     "Do not answer in Russian.")
     query = (
-        "Ты — эксперт по созданию презентаций. Составь план презентации на русском языке.\n"
-        f"Тема: «{topic}». Стиль: {style}.\n"
-        f"Всего слайдов: {total} (титульный + {content_slides} содержательных).\n"
-        f"На каждом содержательном слайде: заголовок, от {max(2, bullets - 1)} до {bullets} коротких тезисов "
-        "(не длиннее 12 слов каждый), image_prompt — короткое описание картинки на английском, "
-        "notes — 1–3 предложения заметок докладчика на русском.\n"
-        "У титульного слайда: title (название), subtitle (подзаголовок), image_prompt.\n"
-        "Верни СТРОГО валидный JSON без markdown-обёртки:\n"
+        f"Тема запроса пользователя: «{topic}»\n\n"
+        "Подготовь презентацию. Требования:\n"
+        f"- {lang_line}\n"
+        f"- Стиль: {style}.\n"
+        f"- Всего ровно {total} слайдов: 1 титульный + ровно {content_slides} содержательных.\n"
+        "- На каждом содержательном слайде: короткий заголовок (до 70 символов) и от 2 до "
+        f"{bullets} тезисов.\n"
+        "- Тезис — одна законченная мысль, до 170 символов, без markdown и нумерации.\n"
+        "- Тезисы конкретные: цифры, факты, аргументы, а не общие слова.\n"
+        "- notes — 2–3 предложения о том, что сказать вслух на этом слайде.\n"
+        "- image_prompt — ОБЯЗАТЕЛЬНОЕ поле каждого слайда и титульного слайда: 4–8 английских слов, "
+        "конкретная сцена, объект или метафора для иллюстрации именно этого слайда (разные для разных слайдов).\n"
+        "- Титульный слайд: title — название презентации, subtitle — одна строка (для кого/о чём), "
+        "image_prompt — английское описание титульной картинки.\n"
+        "- НИКОГДА не пиши слова image_prompt, notes, bullets, title и JSON-разметку внутри текста "
+        "заголовков, тезисов, подзаголовка и заметок — только в соответствующих полях JSON.\n\n"
+        "Верни ТОЛЬКО JSON такой формы (без markdown):\n"
         '{"title": "...", "subtitle": "...", "image_prompt": "...", "slides": ['
-        '{"title": "...", "bullets": ["..."], "image_prompt": "...", "notes": "..."}]}\n'
-        f"В массиве slides — ровно {content_slides} содержательных слайдов (без титульного). "
-        "Текст слайдов — на русском, image_prompt — на английском."
+        '{"title": "...", "bullets": ["...", "..."], "image_prompt": "...", "notes": "..."}]}\n'
+        f"В массиве slides — ровно {content_slides} содержательных слайдов (без титульного)."
     )
-    answer, err = await ai_ask(query)
+    max_tokens = min(7000, 1200 + content_slides * 220)
+    answer, err = await ai_ask(query, max_tokens=max_tokens, temperature=0.6, system=PRES_SYSTEM)
     if not answer:
         return None, err
     plan = _parse_presentation_json(answer)
     if not plan:
         plan = _fallback_presentation_plan(topic, answer, total, bullets)
+    else:
+        have = [s for s in plan.get("slides") or [] if isinstance(s, dict)][:content_slides]
+        plan["slides"] = have
+        missing = content_slides - len(have)
+        if missing > 0:
+            extra = await _ai_more_presentation_slides(topic, style, have, missing, bullets)
+            if extra:
+                have.extend(extra)
+                plan["slides"] = have
+    plan = _normalize_presentation_plan(plan, topic, total, bullets)
     return plan, ""
+
+
+def _pres_search_query(prompt: str, topic: str = "", title: str = "") -> str:
+    q = str(prompt or "")
+    q = re.sub(
+        r"(?i)\b(no text|no letters|no words|no watermark|4k|8k|hd|high quality|"
+        r"photorealistic|photo|illustration|image prompt)\b", " ", q)
+    q = re.sub(r"[^\w\s-]+", " ", q, flags=re.UNICODE)
+    words = [w for w in q.split() if len(w) > 1][:8]
+    if not words:
+        words = [w for w in f"{topic} {title}".split() if len(w) > 1][:8]
+    return " ".join(words) or (topic or "")[:60] or "abstract"
+
+
+async def _pres_wikimedia_image(query: str, seed: int, timeout: int = 15) -> Image.Image | None:
+    """Ищет подходящее фото/иллюстрацию по теме слайда в Wikimedia Commons."""
+    q = _pres_search_query(query)
+    if not q:
+        return None
+    params = {
+        "action": "query", "format": "json", "generator": "search",
+        "gsrsearch": f"{q} filetype:bitmap", "gsrnamespace": "6", "gsrlimit": "10",
+        "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": "1280",
+    }
+    headers = {"User-Agent": "SaveModBot/1.0 (Telegram bot; https://t.me/tr5plbot)"}
+    data = None
+    async with aiohttp.ClientSession(headers=headers) as sess:
+        for attempt in range(2):
+            try:
+                async with sess.get(
+                    "https://commons.wikimedia.org/w/api.php", params=params,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json(content_type=None)
+                        if isinstance(payload, dict) and "query" in payload:
+                            data = payload
+                            break
+            except Exception as e:
+                log.info("presentation image search failed: %s", str(e)[:100])
+            await asyncio.sleep(1.0 + attempt)
+        if not isinstance(data, dict):
+            return None
+        pages = (data.get("query") or {}).get("pages") or {}
+        items = sorted(pages.values(), key=lambda p: p.get("index", 99))
+        candidates: list[tuple[str, float]] = []
+        for p in items:
+            title = str(p.get("title") or "")
+            low = title.lower()
+            if any(w in low for w in _PRES_BAD_TITLE):
+                continue
+            ii = (p.get("imageinfo") or [{}])[0]
+            mime = str(ii.get("mime") or "").lower()
+            if mime not in ("image/jpeg", "image/png", "image/webp"):
+                continue
+            w, h = int(ii.get("width") or 0), int(ii.get("height") or 0)
+            if w < 600 or h < 340:
+                continue
+            ratio = w / max(1, h)
+            if ratio < 1.15 or ratio > 2.6:
+                continue
+            url = ii.get("thumburl") or ii.get("url")
+            if url:
+                candidates.append((str(url), ratio))
+        if not candidates:
+            return None
+        wide = [c for c in candidates if 1.45 <= c[1] <= 2.2] or candidates
+        pick = wide[seed % min(len(wide), 3)][0]
+        urls = [pick] + [c[0] for c in wide if c[0] != pick][:2]
+        for url in urls:
+            try:
+                async with sess.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    if resp.status != 200:
+                        continue
+                    raw = await resp.read()
+                if len(raw) < 2000:
+                    continue
+                img = Image.open(BytesIO(raw))
+                img = img.convert("RGB")
+                img.load()
+                if img.width < 500 or img.height < 300:
+                    continue
+                return img
+            except Exception as e:
+                log.info("presentation image fetch failed: %s", str(e)[:100])
+    return None
 
 
 async def _pres_download_image(prompt: str, seed: int, timeout: int = 35) -> Image.Image | None:
     if not prompt:
         return None
-    url = ("https://image.pollinations.ai/prompt/" + quote(prompt[:280])
-           + f"?width=1024&height=576&nologo=true&seed={seed}")
-    try:
-        async with aiohttp.ClientSession() as sess:
-            async with sess.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.read()
-        img = Image.open(BytesIO(data))
-        img = img.convert("RGB")
-        img.load()
-        return img
-    except Exception as e:
-        log.info("presentation image failed: %s", str(e)[:120])
-        return None
+    return await _pres_wikimedia_image(prompt, seed, timeout=min(timeout, 20))
+
+
+def _pres_make_art(seed: int, theme: dict, style: str = "") -> Image.Image:
+    """Локальная абстрактная иллюстрация — запас, если фото не нашлось."""
+    import colorsys
+    W, H = 1024, 576
+    rnd = random.Random(int(seed) * 7919 + 17)
+    accent = theme.get("accent") or (37, 99, 235)
+    bg = theme.get("bg") or (250, 250, 252)
+    dark = sum(bg) < 300
+    hue_a = colorsys.rgb_to_hsv(*(c / 255 for c in accent))[0]
+    hue_b = (hue_a + rnd.uniform(0.08, 0.22)) % 1.0
+
+    def hsv(h: float, s: float, v: float) -> tuple[int, int, int]:
+        r, g, b = colorsys.hsv_to_rgb(h % 1.0, s, v)
+        return int(r * 255), int(g * 255), int(b * 255)
+
+    if dark:
+        c1, c2 = hsv(hue_a, 0.62, 0.30), hsv(hue_b, 0.55, 0.12)
+        shapes = [hsv(hue_a, 0.55, 0.58), hsv(hue_b, 0.50, 0.66), hsv((hue_a + 0.5) % 1, 0.45, 0.52)]
+    else:
+        c1, c2 = hsv(hue_a, 0.36, 0.97), hsv(hue_b, 0.45, 0.88)
+        shapes = [hsv(hue_a, 0.62, 0.74), hsv(hue_b, 0.55, 0.82), hsv((hue_a + 0.5) % 1, 0.42, 0.72)]
+    small = Image.new("RGB", (64, 36))
+    sp = small.load()
+    for y in range(36):
+        for x in range(64):
+            t = x / 63 * 0.65 + y / 35 * 0.35
+            t = t * t * (3 - 2 * t)
+            sp[x, y] = (int(c1[0] + (c2[0] - c1[0]) * t),
+                        int(c1[1] + (c2[1] - c1[1]) * t),
+                        int(c1[2] + (c2[2] - c1[2]) * t))
+    base = small.resize((W, H), Image.BICUBIC)
+
+    # мягкие цветные пятна (рисуем в малом размере и растягиваем — получается блюр)
+    soft = Image.new("RGBA", (128, 72), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(soft)
+    n_blobs = 3 if "минимал" in (style or "") else rnd.randint(5, 7)
+    for _ in range(n_blobs):
+        cx, cy = rnd.randint(-10, 138), rnd.randint(-10, 82)
+        r = rnd.randint(26, 58)
+        col = rnd.choice(shapes)
+        al = rnd.randint(45, 105)
+        sd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*col, al))
+    blo = soft.resize((W, H), Image.BICUBIC)
+
+    # чёткие геометрические детали
+    sharp = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(sharp)
+    line_col = (*shapes[0], 90)
+    for i in range(rnd.randint(3, 5)):
+        x0 = rnd.randint(-100, W - 100)
+        step = rnd.randint(26, 44)
+        width = rnd.randint(1, 3)
+        for k in range(rnd.randint(4, 8)):
+            d.line([(x0 + k * step, -10), (x0 + k * step + 180, H + 10)], fill=(*line_col[:3], 40), width=width)
+    for i in range(rnd.randint(2, 3)):
+        cx, cy = rnd.randint(200, W - 200), rnd.randint(120, H - 120)
+        for k in range(3):
+            r = 90 + k * 38 + i * 12
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(*shapes[1], 90 - k * 18), width=rnd.randint(2, 4))
+    for i in range(rnd.randint(3, 5)):
+        cx, cy = rnd.randint(60, W - 180), rnd.randint(60, H - 120)
+        s = rnd.randint(14, 34)
+        col = rnd.choice(shapes)
+        if i % 2 == 0:
+            d.ellipse([cx - s, cy - s, cx + s, cy + s], fill=(*col, rnd.randint(110, 170)))
+        else:
+            d.rounded_rectangle([cx - s, cy - s, cx + s, cy + s], radius=s // 3,
+                                outline=(*col, 150), width=rnd.randint(3, 6))
+    out = Image.alpha_composite(base.convert("RGBA"), blo)
+    out = Image.alpha_composite(out, sharp)
+    return out.convert("RGB")
 
 
 def _fit_cover(img: Image.Image, w: int, h: int) -> Image.Image:
@@ -7481,26 +7945,34 @@ async def make_presentation(topic: str, cfg: dict) -> tuple[bytes | None, str, d
     plan, err = await ai_presentation_plan(topic, cfg)
     if not plan:
         return None, "", None, err, ""
+    fmt = str(cfg.get("format") or "pptx").lower()
+    if fmt not in PRES_FORMATS:
+        fmt = "pptx"
     slides = plan.get("slides") or []
     images: list = [None] * (len(slides) + 1)
-    if cfg.get("images"):
+    if cfg.get("images") and fmt != "txt":
+        theme = PRES_THEMES.get(str(cfg.get("theme") or "light"), PRES_THEMES["light"])
+        style = str(cfg.get("style") or "")
         prompts = [plan.get("image_prompt") or plan.get("title") or topic]
         for sl in slides:
             prompts.append(sl.get("image_prompt") or sl.get("title") or topic)
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(4)
 
-        async def _fetch(i, p):
+        async def _fetch(i: int, p: str):
             async with sem:
-                return i, await _pres_download_image(p, seed=1000 + i)
+                img = await _pres_download_image(p, seed=1000 + i)
+            if img is None:
+                try:
+                    img = await asyncio.to_thread(_pres_make_art, 1000 + i, theme, style)
+                except Exception as e:
+                    log.info("presentation art failed: %s", str(e)[:100])
+            return i, img
 
         raw = await asyncio.gather(*[_fetch(i, p) for i, p in enumerate(prompts)],
                                    return_exceptions=True)
         for item in raw:
             if isinstance(item, tuple) and item[1] is not None:
                 images[item[0]] = item[1]
-    fmt = str(cfg.get("format") or "pptx").lower()
-    if fmt not in PRES_FORMATS:
-        fmt = "pptx"
     if fmt == "txt":
         data = _build_txt(plan, cfg)
     elif fmt == "pdf":

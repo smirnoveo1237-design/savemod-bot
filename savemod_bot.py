@@ -2583,6 +2583,54 @@ async def sync_mtproto_time(force: bool = False, timeout: float = 8) -> bool:
     return False
 
 
+async def _store_mtproto_session(name: str, session_string: str,
+                                 user_id: int | None = None) -> None:
+    """Сохраняет строку сессии MTProto в SQLite и Neon (чтобы не терялась)."""
+    if not session_string:
+        return
+    if user_id:
+        try:
+            ac_path = os.path.join(BASE_DIR, "autosender.db")
+            with sqlite3.connect(ac_path, timeout=10) as ac:
+                ac.execute(
+                    "CREATE TABLE IF NOT EXISTS user_sessions "
+                    "(user_id INTEGER PRIMARY KEY, session_string TEXT)"
+                )
+                ac.execute(
+                    "REPLACE INTO user_sessions (user_id, session_string) VALUES (?, ?)",
+                    (user_id, session_string),
+                )
+        except Exception as e:
+            log.info("MTProto session local save fail: %s", str(e)[:120])
+    if neondb.enabled():
+        ok = await neon_call(neondb.save_mtproto_session, name, session_string, user_id)
+        log.info("MTProto session %s -> Neon: %s", name, "ok" if ok else "fail")
+
+
+async def _load_mtproto_session_string(user_id: int) -> tuple[str | None, str | None]:
+    """Ищет сессию пользователя в SQLite, затем в Neon. (строка, имя)."""
+    try:
+        ac_path = os.path.join(BASE_DIR, "autosender.db")
+        if os.path.exists(ac_path):
+            with sqlite3.connect(ac_path, timeout=10) as ac:
+                row = ac.execute(
+                    "SELECT session_string FROM user_sessions WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if row and row[0]:
+                    return row[0], f"acc_{user_id}"
+    except Exception:
+        pass
+    if neondb.enabled():
+        try:
+            rows = await neon_call(neondb.get_mtproto_sessions) or []
+        except Exception:
+            rows = []
+        for r in rows:
+            if r.get("user_id") == user_id and r.get("session_string"):
+                return r["session_string"], (r.get("name") or f"acc_{user_id}")
+    return None, None
+
+
 async def fetch_history_pyrogram(chat_id: int, limit: int,
                                  user_id: int | None = None,
                                  info: dict | None = None) -> list[dict] | None:
@@ -2599,6 +2647,14 @@ async def fetch_history_pyrogram(chat_id: int, limit: int,
     await sync_mtproto_time()
 
     candidates = []
+    seen_sessions: set[str] = set()
+
+    def _add_string(ss: str, name: str, uid: int | None = None):
+        if not ss or ss in seen_sessions:
+            return
+        seen_sessions.add(ss)
+        candidates.append(("string", ss, name, uid))
+
     if user_id:
         try:
             with sqlite3.connect(os.path.join(BASE_DIR, "autosender.db"), timeout=10) as ac:
@@ -2606,9 +2662,20 @@ async def fetch_history_pyrogram(chat_id: int, limit: int,
                     "SELECT session_string FROM user_sessions WHERE user_id = ?", (user_id,)
                 ).fetchone()
                 if row and row[0]:
-                    candidates.append(("string", row[0], f"acc_{user_id}"))
+                    _add_string(row[0], f"acc_{user_id}", user_id)
         except Exception:
             pass
+    # Сессии из Neon: постоянное хранилище, переживает перезапуск контейнера
+    if neondb.enabled():
+        try:
+            neon_rows = await neon_call(neondb.get_mtproto_sessions) or []
+        except Exception:
+            neon_rows = []
+        # сначала сессии этого пользователя
+        neon_rows.sort(key=lambda r: 0 if (user_id and r.get("user_id") == user_id) else 1)
+        for r in neon_rows:
+            _add_string(r.get("session_string") or "", r.get("name") or "neon",
+                        r.get("user_id"))
     sessions_dir = os.path.join(BASE_DIR, "sessions")
     if os.path.isdir(sessions_dir):
         files = []
@@ -2620,7 +2687,7 @@ async def fetch_history_pyrogram(chat_id: int, limit: int,
                 except OSError:
                     files.append((0, fp, fn))
         for _, fp, fn in sorted(files, key=lambda t: -t[0]):
-            candidates.append(("file", fp[:-8], fn))
+            candidates.append(("file", fp[:-8], fn, None))
     if not candidates:
         return None
 
@@ -2629,7 +2696,7 @@ async def fetch_history_pyrogram(chat_id: int, limit: int,
     except ImportError:
         return None
 
-    for kind, value, name in candidates:
+    for kind, value, name, cand_uid in candidates:
         app = None
         try:
             if kind == "string":
@@ -2649,6 +2716,13 @@ async def fetch_history_pyrogram(chat_id: int, limit: int,
                 except Exception:
                     pass
                 continue
+            # Бэкап рабочей сессии в Neon (например, файл sessions/*.session)
+            if (kind == "file" or (kind == "string" and not (user_id and cand_uid == user_id))):
+                try:
+                    ss_bak = await app.export_session_string()
+                    await _store_mtproto_session(name, ss_bak, cand_uid)
+                except Exception as e:
+                    log.info("MTProto session backup (%s) fail: %s", name, str(e)[:120])
             out: list[dict] = []
             try:
                 async for m in app.get_chat_history(chat_id=chat_id, limit=limit):
@@ -5631,8 +5705,14 @@ async def process_command(message: Message, user_id: int, sender: Sender):
             await sender.send("⚠️ Pyrogram не установлен: `pip install pyrogram`")
             return
         workdir = os.path.join(BASE_DIR, "sessions")
-        app = Client(f"login_{user_id}", api_id=int(api_id_v),
-                     api_hash=api_hash_v, workdir=workdir)
+        existing_str, _existing_name = await _load_mtproto_session_string(user_id)
+        if existing_str:
+            app = Client(f"login_{user_id}", api_id=int(api_id_v),
+                         api_hash=api_hash_v, session_string=existing_str,
+                         in_memory=True)
+        else:
+            app = Client(f"login_{user_id}", api_id=int(api_id_v),
+                         api_hash=api_hash_v, workdir=workdir)
         await sync_mtproto_time(force=True)
         try:
             await asyncio.wait_for(app.connect(), timeout=25)
@@ -5649,6 +5729,14 @@ async def process_command(message: Message, user_id: int, sender: Sender):
         except Exception:
             stored_uid = None
         if stored_uid:
+            if not existing_str:
+                sess_str = None
+                try:
+                    sess_str = await app.export_session_string()
+                except Exception as e:
+                    log.info("MTProto export_session_string fail: %s", str(e)[:150])
+                if sess_str:
+                    await _store_mtproto_session(f"login_{user_id}", sess_str, user_id)
             try:
                 await app.disconnect()
             except Exception:
@@ -5741,12 +5829,21 @@ async def process_command(message: Message, user_id: int, sender: Sender):
             )
             return
         pending_mtproto_login.pop(user_id, None)
+        sess_str = None
+        try:
+            sess_str = await pend["app"].export_session_string()
+        except Exception as e:
+            log.info("MTProto export_session_string fail: %s", str(e)[:150])
         try:
             await pend["app"].disconnect()
         except Exception:
             pass
+        if sess_str:
+            await _store_mtproto_session(f"acc_{user_id}", sess_str, user_id)
         await sender.send(
-            "✅ Вход выполнен! Сессия сохранена.\n⏳ Проверяю чтение старой истории…"
+            "✅ Вход выполнен! Сессия сохранена"
+            + (" в базе данных" if sess_str and neondb.enabled() else "")
+            + ".\n⏳ Проверяю чтение старой истории…"
         )
         chat_t = sender.chat_id
         if sender.conn_id is None:

@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS edited_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_neon_edited_chat
     ON edited_messages(chat_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS mtproto_sessions (
+    name           TEXT PRIMARY KEY,
+    user_id        BIGINT,
+    session_string TEXT NOT NULL,
+    updated_at     TIMESTAMPTZ DEFAULT NOW()
+);
 """
 
 _pool = None
@@ -172,6 +179,22 @@ def save_deleted(chat_id: int, owner_id: int | None, user_id: int | None,
     )
 
 
+def save_mtproto_session(name: str, session_string: str,
+                         user_id: int | None = None) -> bool:
+    """Постоянное хранение строки сессии Pyrogram (переживает перезапуск)."""
+    if not enabled() or not name or not session_string:
+        return False
+    rows = _rows(
+        "INSERT INTO mtproto_sessions (name, user_id, session_string, updated_at) "
+        "VALUES (%s, %s, %s, NOW()) "
+        "ON CONFLICT (name) DO UPDATE SET user_id = EXCLUDED.user_id, "
+        "session_string = EXCLUDED.session_string, updated_at = NOW() "
+        "RETURNING name",
+        (name, user_id, session_string),
+    )
+    return bool(rows)
+
+
 def save_edit(chat_id: int, owner_id: int | None, user_id: int | None,
               user_name: str, username: str | None, message_id: int | None,
               old_text: str, new_text: str) -> None:
@@ -263,6 +286,14 @@ def get_deleted_ids(chat_id: int) -> set[int]:
         (chat_id,),
     )
     return {int(r["message_id"]) for r in rows}
+
+
+def get_mtproto_sessions() -> list[dict]:
+    """Все сохранённые сессии MTProto, свежие первыми."""
+    return _rows(
+        "SELECT name, user_id, session_string, updated_at "
+        "FROM mtproto_sessions ORDER BY updated_at DESC"
+    )
 
 
 def get_history_row(chat_id: int, message_id: int) -> dict | None:

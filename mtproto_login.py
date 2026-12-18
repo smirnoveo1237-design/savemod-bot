@@ -22,6 +22,23 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 SESSION_PATH = os.path.join(BASE_DIR, "sessions", "local_login")
 
 
+async def _save_to_neon(app) -> None:
+    """Дублирует сессию в Neon (DATABASE_URL), чтобы она не терялась."""
+    try:
+        import neondb
+        if not neondb.enabled():
+            print("ℹ️ DATABASE_URL не задан — сессия только в файле.")
+            return
+        session_string = await app.export_session_string()
+        neondb.init_schema()
+        if neondb.save_mtproto_session("local_login", session_string, None):
+            print("💾 Сессия сохранена в базе данных (Neon) — бот подхватит её сам.")
+        else:
+            print("⚠️ Не удалось сохранить сессию в базу данных.")
+    except Exception as e:
+        print(f"⚠️ База данных недоступна: {type(e).__name__}: {e}")
+
+
 async def main() -> int:
     api_id = (os.getenv("TG_API_ID") or os.getenv("TELEGRAM_API_ID") or "").strip()
     api_hash = (os.getenv("TG_API_HASH") or os.getenv("TELEGRAM_API_HASH") or "").strip()
@@ -58,6 +75,7 @@ async def main() -> int:
             me = await app.get_me()
             print(f"✅ Вход уже выполнен: {me.first_name} (@{me.username or 'no username'})")
             print(f"💾 Сессия: {SESSION_PATH}.session")
+            await _save_to_neon(app)
             return 0
 
         phone = sys.argv[1].strip() if len(sys.argv) > 1 else input("📱 Номер (+79001234567): ").strip()
@@ -89,6 +107,7 @@ async def main() -> int:
         me = await app.get_me()
         print(f"✅ Вход выполнен: {me.first_name} (@{me.username or 'no username'})")
         print(f"💾 Сессия: {SESSION_PATH}.session")
+        await _save_to_neon(app)
         print("👉 Теперь в боте: .history 3000")
         return 0
     finally:

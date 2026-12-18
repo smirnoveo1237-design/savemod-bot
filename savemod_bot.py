@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 import neondb
+import history_ai
 
 # --- Кодировка вывода: без этого бот падает на Windows (cp1251) ---
 if hasattr(sys.stdout, "reconfigure"):
@@ -3002,8 +3003,11 @@ HELP_TEXT = """🌟 *SAVEMOD BOT* 🌟
 `.history [50-30000]` — подробная статистика: активность, скорость,
   вовлечённость, графики по часам/дням/неделе, слова, эмодзи,
   удалённые сообщения + 🚩 локальные green/red flags
-`.history ai …` — то же + разбор нейросетью (флаги с цитатами,
-  итог и совет; только на русском)
+`.history ai …` — то же + глубокий AI-анализ (эмоции, динамика,
+  конфликты, профили, AI Verdict и др.; только на русском)
+`.history help` — все режимы: verdict, psycho, love, dynamics,
+  patterns, pauses, warm, cold, conflicts, events, topics, words,
+  compare, day/week/month, ask <вопрос>, context <id>, export, stop
 `.mtproto <api_id> <api_hash>` — ключи с my.telegram.org,
   чтобы читать СТАРУЮ переписку (до 5000 сообщений)
 `.login <номер>` → `.code <код>` — вход в аккаунт MTProto
@@ -5989,29 +5993,76 @@ async def process_command(message: Message, user_id: int, sender: Sender):
             )
         return
 
-    # ---------- HISTORY (статистика чата) ----------
+    # ---------- HISTORY (статистика чата + AI-анализ) ----------
     if cmd in ("history", "история", "stats", "стат"):
-        ai_mode = bool(args) and args[0].lower() in ("ai", "ии", "нейро", "нейронка")
-        hargs = args[1:] if ai_mode else args
-        raw = hargs[0].lower() if hargs else ""
-        if not raw:
-            limit = 1000
-        elif raw in ("all", "все", "0"):
-            limit = 30000
-        else:
-            try:
-                limit = max(50, min(30000, int(raw)))
-            except ValueError:
-                await sender.send(
-                    "⚠️ `.history [50-30000]` или `.history all` — например `.history 30000`"
-                )
-                return
+        raw_args = list(args)
+        mode = None
+        if raw_args:
+            first_l = raw_args[0].lower()
+            if first_l in history_ai.MODES:
+                mode = first_l
+                raw_args = raw_args[1:]
+            elif first_l in ("ии", "нейро", "нейронка"):
+                mode = "ai"
+                raw_args = raw_args[1:]
+
+        # Быстрые режимы без загрузки переписки
+        if mode in ("stop", "cancel"):
+            n = history_ai.cancel_user(user_id)
+            await sender.send(
+                "⏹ Останавливаю текущий анализ…" if n else "ℹ️ Активного анализа нет.",
+                parse_mode=None,
+            )
+            return
+        if mode == "help":
+            await sender.send(history_ai.HistoryCommandHandler.help_text(), parse_mode=None)
+            return
+
+        # Лимит сообщений: число или all/все/0 (для ask/context не трогаем текст)
+        limit = 1000
+        hargs = list(raw_args)
+        if mode not in ("ask", "context"):
+            picked_limit = False
+            for i, tok in enumerate(hargs):
+                tl = tok.lower()
+                if not picked_limit and tl in ("all", "все", "0"):
+                    limit = 30000
+                    hargs.pop(i)
+                    picked_limit = True
+                    break
+                if not picked_limit and tl.lstrip("-").isdigit():
+                    val = int(tl)
+                    if mode in (None, "ai", "day", "week", "month", "export") and val < 50:
+                        await sender.send(
+                            "⚠️ `.history [50-30000]` или `.history all` — например `.history 30000`"
+                        )
+                        return
+                    limit = max(50, min(30000, val))
+                    hargs.pop(i)
+                    picked_limit = True
+                    break
+            if mode is None and not picked_limit and hargs and hargs[0].lower() not in ("help",):
+                # Неизвестный аргумент (например `.history abc`) — подсказка
+                tok0 = hargs[0].lower()
+                if tok0 not in history_ai.MODES:
+                    await sender.send(
+                        "⚠️ `.history [50-30000]` или `.history all` — например `.history 30000`\n"
+                        "Новые режимы: `.history help`",
+                        parse_mode=None,
+                    )
+                    return
+        elif mode == "context" and hargs:
+            pass
 
         chat_id = sender.chat_id
         if sender.conn_id is None:
             # В личке бота — берём последний активный бизнес-чат владельца
             last = get_last_chat(user_id)
             if last is None:
+                if mode == "clear":
+                    n = history_ai.AnalysisStore(DB_PATH).clear_chat_cache(chat_id)
+                    await sender.send(f"🧹 Кэш анализа очищен: {n} записей.", parse_mode=None)
+                    return
                 await sender.send(
                 "📭 Истории пока нет.\n\n"
                 "Бот накапливает переписку в подключённых бизнес-чатах. "
@@ -6020,6 +6071,12 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 )
                 return
             chat_id = last
+
+        if mode == "clear":
+            n = history_ai.AnalysisStore(DB_PATH).clear_chat_cache(chat_id)
+            await sender.send(f"🧹 Кэш анализа очищен: {n} записей. Следующий запуск пересчитает всё заново.",
+                              parse_mode=None)
+            return
 
         status = await sender.send(f"⏳ Загружаю до {limit} сообщений…")
 
@@ -6051,12 +6108,24 @@ async def process_command(message: Message, user_id: int, sender: Sender):
                 if m.get("message_id") in del_ids:
                     m["deleted"] = 1
 
-        # .history — только локальный анализ (без ИИ); .history ai — + разбор ИИ
+        # Все AI-режимы (.history ai/verdict/ask/...): новый модульный движок
+        if mode is not None:
+            if mode == "ai":
+                # Совместимость со старым `.history ai`: флаги + итог ИИ
+                report = build_history_stats(msgs, user_id, source=source, meta=info,
+                                             include_flags=False)
+                await _send_report(sender, report)
+                await _history_ai(sender, msgs, user_id, source)
+            handler = _make_history_ai_handler(sender, user_id, chat_id, msgs, source, info)
+            await handler.handle(mode, hargs, msgs, source=source, meta=info)
+            return
+
+        # Обычный .history: статистика (с графиками и флагами) + AI-часть
         report = build_history_stats(msgs, user_id, source=source, meta=info,
-                                     include_flags=not ai_mode)
+                                     include_flags=True)
         await _send_report(sender, report)
-        if ai_mode:
-            await _history_ai(sender, msgs, user_id, source)
+        handler = _make_history_ai_handler(sender, user_id, chat_id, msgs, source, info)
+        await handler.handle("full", [], msgs, source=source, meta=info)
         return
 
     # ---------- INSTANT (мгновенный автоответ в ЛС) ----------
@@ -7013,6 +7082,55 @@ async def ai_ask_ru(query: str, prefer_quality: bool = True) -> tuple[str | None
     if answer or answer2:
         return None, "Модель отвечает не по-русски"
     return None, err2 or err or "Все AI-провайдеры недоступны"
+
+
+# ============================================================
+# HISTORY AI — адаптер к цепочке .aimodels
+# ============================================================
+
+async def _history_ai_ask(prompt: str, **kwargs):
+    """Адаптер: модули history_ai не знают о aiogram и провайдерах."""
+    return await ai_ask(prompt, **kwargs)
+
+
+def _history_ai_available() -> bool:
+    try:
+        return any(
+            ai_provider_available(str(step.get("provider") or ""))
+            for step in get_ai_chain()
+        )
+    except Exception:
+        return False
+
+
+def _history_ai_provider_label() -> str:
+    try:
+        steps = []
+        for step in get_ai_chain()[:4]:
+            prov = str(step.get("provider") or "")
+            if prov and ai_provider_available(prov):
+                steps.append(f"{prov}:{step.get('model') or 'auto'}")
+        return "chain:" + (",".join(steps) if steps else "none")
+    except Exception:
+        return "chain:unknown"
+
+
+def _make_history_ai_handler(sender, user_id: int, chat_id: int,
+                             msgs: list[dict], source: str, meta: dict):
+    client = history_ai.AIClient(
+        _history_ai_ask,
+        available_check=_history_ai_available,
+        provider_label=_history_ai_provider_label(),
+    )
+    store = history_ai.AnalysisStore(DB_PATH)
+
+    def _stats_text(ds):
+        return build_history_stats(ds.msgs, user_id, source=source, meta=meta,
+                                   include_flags=True)
+
+    return history_ai.HistoryCommandHandler(
+        sender, user_id, chat_id, client, store, stats_text_fn=_stats_text,
+    )
 
 
 # ============================================================

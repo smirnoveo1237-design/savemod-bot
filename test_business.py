@@ -283,25 +283,26 @@ async def main():
     check("история чата накапливается", len(B.get_history_messages(CHAT, 100)) > 0,
           str(len(B.get_history_messages(CHAT, 100))))
 
-    # --- .history в бизнес-чате: локальный отчёт, без ИИ ---
+    # --- .history в бизнес-чате: статистика + AI-часть ---
     real_ai = B.ai_ask
 
     async def _fake_ai(q, **kw):
         return "🟢 Зелёные флаги:\n• [тест] Юзер: «привет» — тепло", ""
 
-    rec = await biz(".history 50", OWNER)
-    check(".history возвращает отчёт",
-          any("История чата" in s[1] for s in rec.sent), str(rec.sent))
-    check(".history упоминает инициативу",
-          rec.sent and any("пишет первым" in s[1] or "пуста" in s[1] for s in rec.sent),
-          str(rec.sent))
-    check(".history: графики и локальный анализ",
-          any("<pre>" in s[1] and "Флаг" in s[1] for s in rec.sent), str(rec.sent))
-    check(".history: без ИИ",
-          not any("Флаги и разбор (ИИ)" in s[1] for s in rec.sent), str(rec.sent))
-
     B.ai_ask = _fake_ai
     try:
+        rec = await biz(".history 50", OWNER)
+        check(".history возвращает отчёт",
+              any("История чата" in s[1] for s in rec.sent), str(rec.sent))
+        check(".history упоминает инициативу",
+              rec.sent and any("пишет первым" in s[1] or "пуста" in s[1]
+                               or "Мало данных" in s[1] for s in rec.sent),
+              str(rec.sent))
+        check(".history: графики и локальный анализ",
+              any("<pre>" in s[1] and "Флаг" in s[1] for s in rec.sent), str(rec.sent))
+        check(".history: без старого ИИ-разбора флагов",
+              not any("Флаги и разбор (ИИ)" in s[1] for s in rec.sent), str(rec.sent))
+
         rec_ai = await biz(".history ai 50", OWNER)
         all_ai = [t for _, t, _ in rec_ai.sent] + [t for t, _ in rec_ai.edited]
         check(".history ai: разбор от ИИ",

@@ -11,6 +11,11 @@ __pycache__/
 .venv/
 venv/
 
+# backups and exports
+backups/
+exports/
+.backup_last_path
+
 # temp
 *.tmp
 .bin/

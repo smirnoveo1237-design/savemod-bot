@@ -1,5 +1,7 @@
 import asyncio
 import ast
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -7,6 +9,7 @@ import operator
 import os
 import random
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -26,6 +29,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    WebAppInfo,
 )
 from aiogram.types import BusinessMessagesDeleted
 from dotenv import load_dotenv
@@ -87,6 +91,11 @@ message_cache: dict[tuple[int, int], dict] = {}
 
 # Состояние входа в MTProto (.login -> .code) по id владельца
 pending_mtproto_login: dict[int, dict] = {}
+
+# Web App вход в MTProto: одноразовые ссылки-токены и открытые сессии входа
+MT_LOGIN_TTL = 900
+_web_login_tokens: dict[str, tuple[int, float]] = {}
+pending_web_login: dict[str, dict] = {}
 
 # ============================================================
 # DATABASE
@@ -2605,6 +2614,108 @@ async def _store_mtproto_session(name: str, session_string: str,
     if neondb.enabled():
         ok = await neon_call(neondb.save_mtproto_session, name, session_string, user_id)
         log.info("MTProto session %s -> Neon: %s", name, "ok" if ok else "fail")
+
+
+def webapp_base_url() -> str:
+    """Публичный адрес веб-сервера бота для Web App."""
+    url = (os.getenv("WEBAPP_URL") or os.getenv("PUBLIC_URL") or "").strip().rstrip("/")
+    if url:
+        return url if url.startswith("http") else "https://" + url
+    dom = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or os.getenv("RAILWAY_STATIC_URL")
+           or os.getenv("RENDER_EXTERNAL_HOSTNAME") or "").strip()
+    if not dom:
+        return ""
+    dom = dom.replace("https://", "").replace("http://", "").strip("/")
+    return "https://" + dom
+
+
+def _webapp_login_url(user_id: int) -> str | None:
+    """Одноразовая ссылка на Web App, привязанная к пользователю Telegram."""
+    base = webapp_base_url()
+    if not base:
+        return None
+    now = time.time()
+    for k, (_, ts) in list(_web_login_tokens.items()):
+        if now - ts > MT_LOGIN_TTL:
+            _web_login_tokens.pop(k, None)
+    tok = secrets.token_urlsafe(18)
+    _web_login_tokens[tok] = (int(user_id), now)
+    return f"{base}/mtproto?t={tok}"
+
+
+def _webapp_login_markup(user_id: int) -> InlineKeyboardMarkup | None:
+    url = _webapp_login_url(user_id)
+    if not url:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🌐 Войти в Telegram", web_app=WebAppInfo(url=url))]]
+    )
+
+
+def _validate_telegram_initdata(init_data: str) -> int | None:
+    """Проверяет подпись Telegram Web App initData и возвращает id пользователя."""
+    if not init_data or not TOKEN:
+        return None
+    try:
+        from urllib.parse import parse_qsl
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash", "")
+        if not received_hash:
+            return None
+        check_string = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret_key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, received_hash):
+            return None
+        auth_date = int(pairs.get("auth_date") or 0)
+        if auth_date and time.time() - auth_date > 86400:
+            return None
+        user = json.loads(pairs.get("user") or "{}")
+        uid = int(user.get("id") or 0)
+        return uid or None
+    except Exception:
+        return None
+
+
+def _web_auth_user_id(data: dict) -> int | None:
+    uid = _validate_telegram_initdata(str(data.get("init_data") or ""))
+    if uid:
+        return uid
+    tok = str(data.get("token") or "").strip()
+    if tok:
+        rec = _web_login_tokens.get(tok)
+        if rec and time.time() - rec[1] <= MT_LOGIN_TTL:
+            return rec[0]
+    return None
+
+
+async def _mt_web_cleanup() -> None:
+    now = time.time()
+    for sid, p in list(pending_web_login.items()):
+        if now - p["ts"] > MT_LOGIN_TTL:
+            pending_web_login.pop(sid, None)
+            try:
+                await p["app"].disconnect()
+            except Exception:
+                pass
+
+
+async def _mt_web_finalize(pend: dict) -> bool:
+    """Экспортирует строку сессии после входа и сохраняет её в БД."""
+    app = pend.get("app")
+    sess_str = None
+    try:
+        sess_str = await app.export_session_string()
+    except Exception as e:
+        log.info("WebApp MTProto export fail: %s", str(e)[:150])
+    try:
+        await app.disconnect()
+    except Exception:
+        pass
+    if not sess_str:
+        return False
+    await _store_mtproto_session(f"acc_{pend['user_id']}", sess_str, pend["user_id"])
+    return True
 
 
 async def _load_mtproto_session_string(user_id: int) -> tuple[str | None, str | None]:
@@ -5673,13 +5784,22 @@ async def process_command(message: Message, user_id: int, sender: Sender):
         phone_raw = " ".join(args).strip()
         digits = "".join(c for c in phone_raw if c.isdigit())
         if len(digits) < 10:
-            await sender.send(
+            markup = _webapp_login_markup(user_id)
+            text = (
                 "📱 Нужен номер аккаунта в международном формате:\n"
                 "`.login +79001234567`\n\n"
                 "Код придёт в Telegram (не SMS). Потом: `.code <код>`\n\n"
-                "⚠️ Telegram блокирует вход, если код введён в чат. "
-                "Надёжный способ: `python mtproto_login.py` на компьютере."
             )
+            if markup:
+                text += (
+                    "🌐 Или войди через Web App — номер и код в одном окне, "
+                    "сессия сразу сохранится в базе.\n\n"
+                )
+            text += (
+                "⚠️ Telegram блокирует вход, если код введён в чат. "
+                "Надёжный способ: Web App или `python mtproto_login.py` на компьютере."
+            )
+            await sender.send(text, reply_markup=markup)
             return
         api_id_v = (os.getenv("TG_API_ID") or "").strip()
         api_hash_v = (os.getenv("TG_API_HASH") or "").strip()
@@ -5763,12 +5883,19 @@ async def process_command(message: Message, user_id: int, sender: Sender):
             "app": app, "phone": phone,
             "hash": sent.phone_code_hash, "ts": time.time(),
         }
+        markup = _webapp_login_markup(user_id)
+        web_hint = (
+            "\n\n🌐 Если код не приходит в чат — открой Web App и войди там."
+            if markup else ""
+        )
         await sender.send(
             "📤 Код отправлен в **Telegram** (сообщение от Telegram, не SMS).\n\n"
             "Напиши: `.code <код>`\n"
             "Код действует ~2 минуты, попытка — 15 минут.\n\n"
             "⚠️ Если Telegram погасит код (ввод в чат блокируется) — "
             "войди локально: `python mtproto_login.py`."
+            + web_hint,
+            reply_markup=markup,
         )
         return
 
@@ -8767,6 +8894,161 @@ async def schedule_loop():
 
 
 # ============================================================
+# MTPROTO WEB APP (вход по номеру и коду)
+# ============================================================
+
+async def mt_web_page(request):
+    from aiohttp import web
+    path = os.path.join(BASE_DIR, "mtproto_webapp.html")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return web.Response(text="Web App не найден", status=500)
+    return web.Response(text=text, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def mt_web_send_code(request):
+    from aiohttp import web
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Плохой запрос"}, status=400)
+    user_id = _web_auth_user_id(data)
+    if not user_id:
+        return web.json_response(
+            {"ok": False, "error": "Открой страницу через кнопку в боте: напиши .login"},
+            status=403,
+        )
+    api_id = (os.getenv("TG_API_ID") or os.getenv("TELEGRAM_API_ID") or "").strip()
+    api_hash = (os.getenv("TG_API_HASH") or os.getenv("TELEGRAM_API_HASH") or "").strip()
+    if not api_id or not api_hash:
+        return web.json_response({"ok": False, "error": "Не заданы TG_API_ID / TG_API_HASH"})
+    digits = "".join(c for c in str(data.get("phone") or "") if c.isdigit())
+    if len(digits) < 10:
+        return web.json_response({"ok": False, "error": "Введи номер в формате +79001234567"})
+    phone = "+" + digits
+    try:
+        from pyrogram import Client
+    except ImportError:
+        return web.json_response({"ok": False, "error": "Pyrogram не установлен на сервере"})
+
+    await _mt_web_cleanup()
+    for sid, p in list(pending_web_login.items()):
+        if p["user_id"] == user_id:
+            pending_web_login.pop(sid, None)
+            try:
+                await p["app"].disconnect()
+            except Exception:
+                pass
+
+    await sync_mtproto_time(force=False)
+    app = Client(f"web_{user_id}_{int(time.time())}", api_id=int(api_id),
+                 api_hash=api_hash, in_memory=True)
+    try:
+        await asyncio.wait_for(app.connect(), timeout=25)
+        sent = await asyncio.wait_for(app.send_code(phone), timeout=25)
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        log.info("WebApp send_code fail: %s", msg[:150])
+        try:
+            await app.disconnect()
+        except Exception:
+            pass
+        low = msg.upper()
+        if "FLOOD" in low:
+            friendly = "Telegram просит подождать. Попробуй позже."
+        elif "PHONE_NUMBER_INVALID" in low:
+            friendly = "Неверный номер. Проверь формат +79001234567."
+        else:
+            friendly = f"Не удалось отправить код ({type(e).__name__}). Проверь номер и попробуй ещё раз."
+        return web.json_response({"ok": False, "error": friendly})
+
+    sid = secrets.token_urlsafe(18)
+    pending_web_login[sid] = {
+        "app": app, "user_id": user_id, "phone": phone,
+        "hash": sent.phone_code_hash, "ts": time.time(),
+    }
+    return web.json_response({"ok": True, "sid": sid})
+
+
+async def mt_web_verify(request):
+    from aiohttp import web
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Плохой запрос"}, status=400)
+    sid = str(data.get("sid") or "")
+    code = "".join(c for c in str(data.get("code") or "") if c.isdigit())
+    pend = pending_web_login.get(sid)
+    if not pend or time.time() - pend["ts"] > MT_LOGIN_TTL:
+        if pend:
+            pending_web_login.pop(sid, None)
+        return web.json_response({"ok": False, "error": "Время входа вышло. Начни заново: введи номер."})
+    if not code:
+        return web.json_response({"ok": False, "error": "Введи код из Telegram"})
+    try:
+        await asyncio.wait_for(
+            pend["app"].sign_in(pend["phone"], pend["hash"], code), timeout=25
+        )
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        if "SessionPasswordNeeded" in type(e).__name__ or "SESSION_PASSWORD_NEEDED" in msg.upper():
+            pend["ts"] = time.time()
+            return web.json_response({"ok": False, "need_password": True,
+                                      "error": "Включён пароль 2FA. Введи облачный пароль."})
+        if "PHONE_CODE_EXPIRED" in msg.upper():
+            try:
+                sent2 = await asyncio.wait_for(
+                    pend["app"].resend_code(pend["phone"], pend["hash"]), timeout=20
+                )
+                pend["hash"] = getattr(sent2, "phone_code_hash", pend["hash"])
+                pend["ts"] = time.time()
+                return web.json_response({
+                    "ok": False,
+                    "error": "Код истёк — отправил новый код в Telegram. Введи его.",
+                })
+            except Exception as e2:
+                log.info("WebApp resend_code fail: %s", str(e2)[:150])
+        log.info("WebApp sign_in fail: %s", msg[:150])
+        if "PHONE_CODE_INVALID" in msg.upper():
+            return web.json_response({"ok": False, "error": "Неверный код. Проверь и попробуй снова."})
+        return web.json_response({"ok": False, "error": f"Код не принят: {msg[:150]}"})
+    pending_web_login.pop(sid, None)
+    saved = await _mt_web_finalize(pend)
+    return web.json_response({"ok": True, "saved": saved})
+
+
+async def mt_web_password(request):
+    from aiohttp import web
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Плохой запрос"}, status=400)
+    sid = str(data.get("sid") or "")
+    pwd = str(data.get("password") or "")
+    pend = pending_web_login.get(sid)
+    if not pend or time.time() - pend["ts"] > MT_LOGIN_TTL:
+        if pend:
+            pending_web_login.pop(sid, None)
+        return web.json_response({"ok": False, "error": "Время входа вышло. Начни заново: введи номер."})
+    if not pwd:
+        return web.json_response({"ok": False, "error": "Введи облачный пароль"})
+    try:
+        await asyncio.wait_for(pend["app"].check_password(pwd), timeout=25)
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        log.info("WebApp check_password fail: %s", msg[:150])
+        if "PASSWORD_HASH_INVALID" in msg.upper() or "PASSWORD" in msg.upper():
+            return web.json_response({"ok": False, "error": "Неверный пароль. Попробуй снова."})
+        return web.json_response({"ok": False, "error": f"Пароль не принят: {msg[:150]}"})
+    pending_web_login.pop(sid, None)
+    saved = await _mt_web_finalize(pend)
+    return web.json_response({"ok": True, "saved": saved})
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -8799,6 +9081,10 @@ async def main():
         return web.Response(text="OK")
     app.router.add_get("/", _health)
     app.router.add_get("/health", _health)
+    app.router.add_get("/mtproto", mt_web_page)
+    app.router.add_post("/mtproto/api/send_code", mt_web_send_code)
+    app.router.add_post("/mtproto/api/verify", mt_web_verify)
+    app.router.add_post("/mtproto/api/password", mt_web_password)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)

@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Вход в Telegram — SaveMod</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: #0f1419;
+    --card: #1a2129;
+    --line: #2c3742;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #2ea6ff;
+    --accent2: #1c8fe0;
+    --err: #ff6b6b;
+    --ok: #4ade80;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
+  body { min-height: 100vh; display: flex; align-items: flex-start; justify-content: center; padding: 24px 16px 40px; }
+  .card { width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 24px 20px; box-shadow: 0 12px 32px rgba(0,0,0,.35); }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: var(--muted); font-size: 14px; line-height: 1.45; margin: 0 0 20px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 0 0 6px; }
+  input {
+    width: 100%; padding: 14px 14px; font-size: 17px; color: var(--text);
+    background: #0f1419; border: 1px solid var(--line); border-radius: 12px; outline: none;
+    margin-bottom: 14px;
+  }
+  input:focus { border-color: var(--accent); }
+  button {
+    width: 100%; padding: 14px; font-size: 16px; font-weight: 600; color: #fff;
+    background: var(--accent); border: none; border-radius: 12px; cursor: pointer;
+    transition: background .15s;
+  }
+  button:hover { background: var(--accent2); }
+  button:disabled { opacity: .55; cursor: default; }
+  .link-btn { background: transparent; color: var(--accent); font-weight: 500; padding: 8px; margin-top: 8px; }
+  .link-btn:hover { background: transparent; text-decoration: underline; }
+  .msg { margin-top: 14px; padding: 12px 14px; border-radius: 12px; font-size: 14px; line-height: 1.45; display: none; }
+  .msg.show { display: block; }
+  .msg.error { background: rgba(255,107,107,.12); border: 1px solid rgba(255,107,107,.35); color: #ffb3b3; }
+  .msg.ok { background: rgba(74,222,128,.12); border: 1px solid rgba(74,222,128,.35); color: #b9f7d0; }
+  .step { display: none; }
+  .step.active { display: block; }
+  .success-icon { font-size: 46px; text-align: center; margin: 6px 0 12px; }
+  .hint { margin-top: 18px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .code-input { letter-spacing: 6px; text-align: center; font-size: 24px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Вход в Telegram</h1>
+  <p class="sub">Войди по номеру телефона. Сессия сохранится в базе бота и не сбросится после перезапуска.</p>
+
+  <div id="step-blocked" class="step">
+    <div class="msg error show">Открой эту страницу через кнопку в боте: напиши <b>.login</b> в чате с ботом.</div>
+  </div>
+
+  <div id="step-phone" class="step">
+    <label for="phone">Номер телефона</label>
+    <input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+79001234567">
+    <button id="btn-phone" type="button">Отправить код</button>
+  </div>
+
+  <div id="step-code" class="step">
+    <label for="code">Код из Telegram</label>
+    <input id="code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="12345">
+    <button id="btn-code" type="button">Войти</button>
+    <button id="btn-back-phone" class="link-btn" type="button">Изменить номер</button>
+  </div>
+
+  <div id="step-password" class="step">
+    <label for="password">Облачный пароль (2FA)</label>
+    <input id="password" type="password" autocomplete="current-password" placeholder="Пароль">
+    <button id="btn-password" type="button">Подтвердить</button>
+  </div>
+
+  <div id="step-done" class="step">
+    <div class="success-icon">✅</div>
+    <div class="msg ok show" id="done-text">Готово! Вход выполнен, сессия сохранена в базе бота.</div>
+    <p class="sub" style="margin-top:14px">Закрой это окно и напиши в боте <b>.history 10</b> — бот проверит доступ к старой переписке.</p>
+  </div>
+
+  <div id="msg" class="msg"></div>
+
+  <p class="hint">Код приходит в Telegram от служебного аккаунта Telegram (не SMS). Бот не видит твой пароль и код — они уходят напрямую в Telegram.</p>
+</div>
+
+<script>
+(function () {
+  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    try { tg.ready(); tg.expand(); } catch (e) {}
+  }
+  var initData = tg && tg.initData ? tg.initData : "";
+  var params = new URLSearchParams(window.location.search);
+  var token = params.get("t") || "";
+
+  var sid = "";
+  var msgEl = document.getElementById("msg");
+
+  function showStep(id) {
+    ["step-blocked", "step-phone", "step-code", "step-password", "step-done"].forEach(function (s) {
+      var el = document.getElementById(s);
+      el.classList.toggle("active", s === id);
+    });
+  }
+
+  function showMsg(text, kind) {
+    if (!text) { msgEl.className = "msg"; msgEl.textContent = ""; return; }
+    msgEl.className = "msg show " + (kind === "ok" ? "ok" : "error");
+    msgEl.textContent = text;
+  }
+
+  function setBusy(btn, busy) {
+    btn.disabled = busy;
+  }
+
+  function post(path, body) {
+    return fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().catch(function () { return { ok: false, error: "Сервер вернул ошибку" }; });
+    }).catch(function () {
+      return { ok: false, error: "Нет связи с ботом. Попробуй ещё раз." };
+    });
+  }
+
+  if (!initData && !token) {
+    showStep("step-blocked");
+    return;
+  }
+  showStep("step-phone");
+
+  document.getElementById("btn-phone").addEventListener("click", function () {
+    var btn = this;
+    var phone = document.getElementById("phone").value.trim();
+    if (phone.replace(/\D/g, "").length < 10) {
+      showMsg("Введи номер в формате +79001234567", "error");
+      return;
+    }
+    showMsg("");
+    setBusy(btn, true);
+    post("/mtproto/api/send_code", { phone: phone, init_data: initData, token: token }).then(function (res) {
+      setBusy(btn, false);
+      if (res.ok && res.sid) {
+        sid = res.sid;
+        showStep("step-code");
+        document.getElementById("code").value = "";
+        document.getElementById("code").focus();
+      } else {
+        showMsg(res.error || "Не удалось отправить код", "error");
+      }
+    });
+  });
+
+  document.getElementById("btn-back-phone").addEventListener("click", function () {
+    showMsg("");
+    showStep("step-phone");
+  });
+
+  document.getElementById("btn-code").addEventListener("click", function () {
+    var btn = this;
+    var code = document.getElementById("code").value.replace(/\D/g, "");
+    if (!code) {
+      showMsg("Введи код из сообщения Telegram", "error");
+      return;
+    }
+    showMsg("");
+    setBusy(btn, true);
+    post("/mtproto/api/verify", { sid: sid, code: code }).then(function (res) {
+      setBusy(btn, false);
+      if (res.ok) {
+        showStep("step-done");
+      } else if (res.need_password) {
+        showMsg("");
+        showStep("step-password");
+        document.getElementById("password").value = "";
+        document.getElementById("password").focus();
+      } else {
+        showMsg(res.error || "Код не принят", "error");
+      }
+    });
+  });
+
+  document.getElementById("btn-password").addEventListener("click", function () {
+    var btn = this;
+    var pwd = document.getElementById("password").value;
+    if (!pwd) {
+      showMsg("Введи облачный пароль", "error");
+      return;
+    }
+    showMsg("");
+    setBusy(btn, true);
+    post("/mtproto/api/password", { sid: sid, password: pwd }).then(function (res) {
+      setBusy(btn, false);
+      if (res.ok) {
+        showStep("step-done");
+      } else {
+        showMsg(res.error || "Пароль не принят", "error");
+        document.getElementById("password").value = "";
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>
